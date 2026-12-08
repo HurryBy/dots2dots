@@ -1,0 +1,2001 @@
+{
+  "date": "2026-12-05",
+  "timezone": "Asia/Shanghai",
+  "upstream_version": "2.7.1",
+  "upstream_revision": "4efa852c54018ccfb8a86a577827dabc821dd75a",
+  "profiles": {
+    "before": {
+      "d2d/noise/tcp": {
+        "source_files": [
+          "easytier-core/before/1-d2d-noise-tcp.json",
+          "easytier-core/before/2-d2d-noise-tcp.json",
+          "easytier-core/before/3-d2d-noise-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 2357.5156921109997,
+          "min": 2317.8326777761076,
+          "max": 2374.3154136803896
+        },
+        "rtt_p50_ms": {
+          "median": 0.0584,
+          "min": 0.058,
+          "max": 0.058699999999999995
+        },
+        "rtt_p95_ms": {
+          "median": 0.1051,
+          "min": 0.0941,
+          "max": 0.1053
+        },
+        "rtt_p99_ms": {
+          "median": 0.1686,
+          "min": 0.1525,
+          "max": 0.1707
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.35,
+          "min": 0.31,
+          "max": 0.359
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.7601,
+          "min": 0.6109,
+          "max": 0.7789
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.939,
+          "min": 0.8114,
+          "max": 1.1726
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 99.99979644346013,
+          "min": 99.99979296866374,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 3,
+          "min": 0,
+          "max": 3
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.3936919908330638,
+          "min": 1.2678134952380113,
+          "max": 1.4073936707859087
+        },
+        "loaded_probe_successes": 1364,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "d2d/noise/udp": {
+        "source_files": [
+          "easytier-core/before/1-d2d-noise-udp.json",
+          "easytier-core/before/2-d2d-noise-udp.json",
+          "easytier-core/before/3-d2d-noise-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 695.5442380325342,
+          "min": 692.6942107587948,
+          "max": 703.377329430587
+        },
+        "rtt_p50_ms": {
+          "median": 0.048600000000000004,
+          "min": 0.047299999999999995,
+          "max": 0.0488
+        },
+        "rtt_p95_ms": {
+          "median": 0.0838,
+          "min": 0.0785,
+          "max": 0.0869
+        },
+        "rtt_p99_ms": {
+          "median": 0.1389,
+          "min": 0.1353,
+          "max": 0.1529
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.5363,
+          "min": 0.5186999999999999,
+          "max": 0.5424
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.6981999999999999,
+          "min": 0.6890000000000001,
+          "max": 0.7105
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.8164,
+          "min": 0.7944,
+          "max": 0.8746
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 2.8686804753262742,
+          "min": 2.758333956110498,
+          "max": 2.871004763883758
+        },
+        "loaded_probe_successes": 1365,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/tcp": {
+        "source_files": [
+          "easytier-core/before/1-easytier-aes-gcm-tcp.json",
+          "easytier-core/before/2-easytier-aes-gcm-tcp.json",
+          "easytier-core/before/3-easytier-aes-gcm-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 4601.198907379752,
+          "min": 4569.255198628299,
+          "max": 4617.603705036345
+        },
+        "rtt_p50_ms": {
+          "median": 0.0552,
+          "min": 0.0518,
+          "max": 0.058100000000000006
+        },
+        "rtt_p95_ms": {
+          "median": 0.09469999999999999,
+          "min": 0.0777,
+          "max": 0.1034
+        },
+        "rtt_p99_ms": {
+          "median": 0.1447,
+          "min": 0.11610000000000001,
+          "max": 0.16970000000000002
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.976,
+          "min": 0.9724,
+          "max": 0.9835
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1698,
+          "min": 1.1375,
+          "max": 1.1759
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.2265,
+          "min": 1.1949,
+          "max": 1.3066
+        },
+        "delivery_pct": {
+          "median": 99.62937157069315,
+          "min": 99.32546275388799,
+          "max": 99.69661698931046
+        },
+        "delivery_of_attempted_pct": {
+          "median": 65.03010984128372,
+          "min": 64.96686124395022,
+          "max": 65.32856180012064
+        },
+        "send_failures": {
+          "median": 1525686,
+          "min": 1507260,
+          "max": 1547786
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.5311512451127048,
+          "min": 0.5303935894797244,
+          "max": 0.5318193173316315
+        },
+        "loaded_probe_successes": 613,
+        "loaded_probe_failures": 182,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/udp": {
+        "source_files": [
+          "easytier-core/before/1-easytier-aes-gcm-udp.json",
+          "easytier-core/before/2-easytier-aes-gcm-udp.json",
+          "easytier-core/before/3-easytier-aes-gcm-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 1368.0195980151445,
+          "min": 1355.5331128126438,
+          "max": 1368.3463753876952
+        },
+        "rtt_p50_ms": {
+          "median": 0.0536,
+          "min": 0.0513,
+          "max": 0.054200000000000005
+        },
+        "rtt_p95_ms": {
+          "median": 0.0785,
+          "min": 0.075,
+          "max": 0.0851
+        },
+        "rtt_p99_ms": {
+          "median": 0.12689999999999999,
+          "min": 0.1263,
+          "max": 0.1624
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.3958,
+          "min": 3.3954,
+          "max": 3.4399
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.7321,
+          "min": 3.6275999999999997,
+          "max": 3.7502
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.8173,
+          "min": 3.7943000000000002,
+          "max": 3.8448
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 18.681980885879533,
+          "min": 18.567699651330777,
+          "max": 18.72318132141431
+        },
+        "send_failures": {
+          "median": 3712491,
+          "min": 3689366,
+          "max": 3751775
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.762306419432326,
+          "min": 1.7320780448343585,
+          "max": 1.7732359234109176
+        },
+        "loaded_probe_successes": 273,
+        "loaded_probe_failures": 1019,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/tcp": {
+        "source_files": [
+          "easytier-core/before/1-easytier-chacha20-tcp.json",
+          "easytier-core/before/2-easytier-chacha20-tcp.json",
+          "easytier-core/before/3-easytier-chacha20-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 4661.504715273969,
+          "min": 4645.103592726136,
+          "max": 4698.678253631766
+        },
+        "rtt_p50_ms": {
+          "median": 0.053399999999999996,
+          "min": 0.0531,
+          "max": 0.057800000000000004
+        },
+        "rtt_p95_ms": {
+          "median": 0.09069999999999999,
+          "min": 0.0809,
+          "max": 0.0996
+        },
+        "rtt_p99_ms": {
+          "median": 0.1565,
+          "min": 0.1307,
+          "max": 0.1565
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.9789,
+          "min": 0.9731,
+          "max": 0.9828
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1461999999999999,
+          "min": 1.1358,
+          "max": 1.1599
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.2383,
+          "min": 1.236,
+          "max": 1.2972000000000001
+        },
+        "delivery_pct": {
+          "median": 99.89222686245454,
+          "min": 99.79426713271367,
+          "max": 99.91060094540016
+        },
+        "delivery_of_attempted_pct": {
+          "median": 88.61611921490015,
+          "min": 88.16613344410759,
+          "max": 89.17282893778231
+        },
+        "send_failures": {
+          "median": 371209,
+          "min": 350617,
+          "max": 387113
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.5286189088607562,
+          "min": 0.5280243040697739,
+          "max": 0.5350699931425251
+        },
+        "loaded_probe_successes": 874,
+        "loaded_probe_failures": 158,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/udp": {
+        "source_files": [
+          "easytier-core/before/1-easytier-chacha20-udp.json",
+          "easytier-core/before/2-easytier-chacha20-udp.json",
+          "easytier-core/before/3-easytier-chacha20-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 1348.006318929585,
+          "min": 1339.4553372426797,
+          "max": 1359.1751798940204
+        },
+        "rtt_p50_ms": {
+          "median": 0.053,
+          "min": 0.0524,
+          "max": 0.0554
+        },
+        "rtt_p95_ms": {
+          "median": 0.0844,
+          "min": 0.082,
+          "max": 0.0856
+        },
+        "rtt_p99_ms": {
+          "median": 0.1608,
+          "min": 0.1597,
+          "max": 0.1622
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.4,
+          "min": 3.3767,
+          "max": 3.4027
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.7161,
+          "min": 3.6686,
+          "max": 3.7499000000000002
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.8815999999999997,
+          "min": 3.8249999999999997,
+          "max": 4.4138
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 99.99952533748505,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 24.93256852305699,
+          "min": 24.878014868757546,
+          "max": 25.30837353681742
+        },
+        "send_failures": {
+          "median": 2528594,
+          "min": 2487024,
+          "max": 2558226
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.7826968622681065,
+          "min": 1.762309761266425,
+          "max": 1.794001177269054
+        },
+        "loaded_probe_successes": 342,
+        "loaded_probe_failures": 930,
+        "idle_rtt_successes": 3000
+      }
+    },
+    "after": {
+      "d2d/noise/tcp": {
+        "source_files": [
+          "easytier-core/after/1-d2d-noise-tcp.json",
+          "easytier-core/after/2-d2d-noise-tcp.json",
+          "easytier-core/after/3-d2d-noise-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 1265.17314945622,
+          "min": 961.0597240150391,
+          "max": 1648.540550852211
+        },
+        "rtt_p50_ms": {
+          "median": 0.0536,
+          "min": 0.053,
+          "max": 0.054200000000000005
+        },
+        "rtt_p95_ms": {
+          "median": 0.0956,
+          "min": 0.0789,
+          "max": 0.0961
+        },
+        "rtt_p99_ms": {
+          "median": 0.15589999999999998,
+          "min": 0.14770000000000003,
+          "max": 0.1623
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.47169999999999995,
+          "min": 0.3682,
+          "max": 0.4781
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.6819000000000002,
+          "min": 1.5367,
+          "max": 1.8128
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 2.0504,
+          "min": 2.0462000000000002,
+          "max": 3.0534
+        },
+        "delivery_pct": {
+          "median": 99.9705090868876,
+          "min": 99.95557300835627,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 21.04128711775523,
+          "min": 16.00244544369619,
+          "max": 29.7058477617172
+        },
+        "send_failures": {
+          "median": 2967938,
+          "min": 2438262,
+          "max": 3152934
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.6133841608611177,
+          "min": 1.5114836825414693,
+          "max": 2.2406959757113283
+        },
+        "loaded_probe_successes": 449,
+        "loaded_probe_failures": 886,
+        "idle_rtt_successes": 3000
+      },
+      "d2d/noise/udp": {
+        "source_files": [
+          "easytier-core/after/1-d2d-noise-udp.json",
+          "easytier-core/after/2-d2d-noise-udp.json",
+          "easytier-core/after/3-d2d-noise-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 812.0816771152342,
+          "min": 793.8268911795091,
+          "max": 839.907837562788
+        },
+        "rtt_p50_ms": {
+          "median": 0.0462,
+          "min": 0.0439,
+          "max": 0.0466
+        },
+        "rtt_p95_ms": {
+          "median": 0.0781,
+          "min": 0.07229999999999999,
+          "max": 0.0922
+        },
+        "rtt_p99_ms": {
+          "median": 0.1303,
+          "min": 0.1034,
+          "max": 0.1372
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.4341,
+          "min": 0.4176,
+          "max": 0.4442
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.6057,
+          "min": 0.5801,
+          "max": 0.8158
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.0015,
+          "min": 0.8444,
+          "max": 1.1203999999999998
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 2.551035691477746,
+          "min": 2.5454276436003265,
+          "max": 2.584007560536821
+        },
+        "loaded_probe_successes": 1364,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/tcp": {
+        "source_files": [
+          "easytier-core/after/1-easytier-aes-gcm-tcp.json",
+          "easytier-core/after/2-easytier-aes-gcm-tcp.json",
+          "easytier-core/after/3-easytier-aes-gcm-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 4651.652970520402,
+          "min": 4632.31346500436,
+          "max": 4671.765077021928
+        },
+        "rtt_p50_ms": {
+          "median": 0.055600000000000004,
+          "min": 0.0526,
+          "max": 0.055600000000000004
+        },
+        "rtt_p95_ms": {
+          "median": 0.0895,
+          "min": 0.0889,
+          "max": 0.0922
+        },
+        "rtt_p99_ms": {
+          "median": 0.1572,
+          "min": 0.1356,
+          "max": 0.1632
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.9708,
+          "min": 0.9689,
+          "max": 0.9717
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1679,
+          "min": 1.107,
+          "max": 1.2147
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.3083,
+          "min": 1.2672,
+          "max": 1.3457000000000001
+        },
+        "delivery_pct": {
+          "median": 99.67515062671701,
+          "min": 99.15870537395818,
+          "max": 99.69424956763345
+        },
+        "delivery_of_attempted_pct": {
+          "median": 64.78669729675782,
+          "min": 64.75470053487317,
+          "max": 65.97799162279998
+        },
+        "send_failures": {
+          "median": 1571747,
+          "min": 1468676,
+          "max": 1580387
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.5294555221317966,
+          "min": 0.5204198502899681,
+          "max": 0.5344818621655939
+        },
+        "loaded_probe_successes": 783,
+        "loaded_probe_failures": 194,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/udp": {
+        "source_files": [
+          "easytier-core/after/1-easytier-aes-gcm-udp.json",
+          "easytier-core/after/2-easytier-aes-gcm-udp.json",
+          "easytier-core/after/3-easytier-aes-gcm-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 1359.8293805966166,
+          "min": 1358.7469104429329,
+          "max": 1373.862570472925
+        },
+        "rtt_p50_ms": {
+          "median": 0.054799999999999995,
+          "min": 0.0547,
+          "max": 0.0564
+        },
+        "rtt_p95_ms": {
+          "median": 0.0925,
+          "min": 0.0869,
+          "max": 0.0936
+        },
+        "rtt_p99_ms": {
+          "median": 0.1555,
+          "min": 0.13899999999999998,
+          "max": 0.1707
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.421,
+          "min": 3.414,
+          "max": 3.4322
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.7233,
+          "min": 3.6584,
+          "max": 3.7605
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.7452,
+          "min": 3.7418,
+          "max": 3.8392
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 99.99953426960667,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 18.615164307735427,
+          "min": 18.4820409101036,
+          "max": 18.907137171196304
+        },
+        "send_failures": {
+          "median": 3716878,
+          "min": 3683662,
+          "max": 3746748
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.7613064725703258,
+          "min": 1.7283044307467321,
+          "max": 1.7761408945043768
+        },
+        "loaded_probe_successes": 269,
+        "loaded_probe_failures": 1024,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/tcp": {
+        "source_files": [
+          "easytier-core/after/1-easytier-chacha20-tcp.json",
+          "easytier-core/after/2-easytier-chacha20-tcp.json",
+          "easytier-core/after/3-easytier-chacha20-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 4712.449239279668,
+          "min": 4688.644171131323,
+          "max": 4717.855070998563
+        },
+        "rtt_p50_ms": {
+          "median": 0.0532,
+          "min": 0.052500000000000005,
+          "max": 0.0536
+        },
+        "rtt_p95_ms": {
+          "median": 0.0875,
+          "min": 0.07880000000000001,
+          "max": 0.0959
+        },
+        "rtt_p99_ms": {
+          "median": 0.13899999999999998,
+          "min": 0.10500000000000001,
+          "max": 0.1709
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.9803,
+          "min": 0.9732999999999999,
+          "max": 0.9859000000000001
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1161,
+          "min": 1.106,
+          "max": 1.1488
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.4504,
+          "min": 1.2654,
+          "max": 1.5526
+        },
+        "delivery_pct": {
+          "median": 99.82575098702515,
+          "min": 99.73491097370513,
+          "max": 99.86917699481353
+        },
+        "delivery_of_attempted_pct": {
+          "median": 88.2691078456721,
+          "min": 87.76396686178519,
+          "max": 88.64903512826439
+        },
+        "send_failures": {
+          "median": 384167,
+          "min": 373349,
+          "max": 403590
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.5291708140415422,
+          "min": 0.5143708465266859,
+          "max": 0.5357823836155851
+        },
+        "loaded_probe_successes": 648,
+        "loaded_probe_failures": 83,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/udp": {
+        "source_files": [
+          "easytier-core/after/1-easytier-chacha20-udp.json",
+          "easytier-core/after/2-easytier-chacha20-udp.json",
+          "easytier-core/after/3-easytier-chacha20-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 1365.355418090505,
+          "min": 1356.0025690409768,
+          "max": 1373.5822366837442
+        },
+        "rtt_p50_ms": {
+          "median": 0.0554,
+          "min": 0.0543,
+          "max": 0.0564
+        },
+        "rtt_p95_ms": {
+          "median": 0.08739999999999999,
+          "min": 0.08650000000000001,
+          "max": 0.0883
+        },
+        "rtt_p99_ms": {
+          "median": 0.1499,
+          "min": 0.1301,
+          "max": 0.154
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.3928000000000003,
+          "min": 3.3866,
+          "max": 3.4158999999999997
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.6525,
+          "min": 3.6517,
+          "max": 3.7225
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.8414,
+          "min": 3.7533000000000003,
+          "max": 3.9101
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 25.10151794620843,
+          "min": 24.828027328191336,
+          "max": 25.140895547560156
+        },
+        "send_failures": {
+          "median": 2556660,
+          "min": 2546836,
+          "max": 2566744
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.7829224552495386,
+          "min": 1.7116992095602792,
+          "max": 1.7893524088805848
+        },
+        "loaded_probe_successes": 360,
+        "loaded_probe_failures": 909,
+        "idle_rtt_successes": 3000
+      }
+    },
+    "final": {
+      "d2d/noise/tcp": {
+        "source_files": [
+          "easytier-core/final/1-d2d-noise-tcp.json",
+          "easytier-core/final/2-d2d-noise-tcp.json",
+          "easytier-core/final/3-d2d-noise-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 3572.8183525340305,
+          "min": 3547.785322029254,
+          "max": 3796.026409255558
+        },
+        "rtt_p50_ms": {
+          "median": 0.0543,
+          "min": 0.0537,
+          "max": 0.0547
+        },
+        "rtt_p95_ms": {
+          "median": 0.0857,
+          "min": 0.0813,
+          "max": 0.102
+        },
+        "rtt_p99_ms": {
+          "median": 0.1449,
+          "min": 0.1425,
+          "max": 0.148
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.4504,
+          "min": 0.30210000000000004,
+          "max": 0.7562
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.7671,
+          "min": 1.3932,
+          "max": 1.7848
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 2.4546,
+          "min": 1.7528000000000001,
+          "max": 2.5302
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.9210095105611885,
+          "min": 0.876577570313955,
+          "max": 0.9724115868413774
+        },
+        "loaded_probe_successes": 1335,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "d2d/noise/udp": {
+        "source_files": [
+          "easytier-core/final/1-d2d-noise-udp.json",
+          "easytier-core/final/2-d2d-noise-udp.json",
+          "easytier-core/final/3-d2d-noise-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 814.5777155328287,
+          "min": 812.9598858217383,
+          "max": 828.744878334866
+        },
+        "rtt_p50_ms": {
+          "median": 0.0434,
+          "min": 0.043300000000000005,
+          "max": 0.044
+        },
+        "rtt_p95_ms": {
+          "median": 0.0745,
+          "min": 0.07200000000000001,
+          "max": 0.0772
+        },
+        "rtt_p99_ms": {
+          "median": 0.1409,
+          "min": 0.1402,
+          "max": 0.19039999999999999
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.4449,
+          "min": 0.41859999999999997,
+          "max": 0.4547
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.6032000000000001,
+          "min": 0.5852,
+          "max": 0.6304000000000001
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.8422,
+          "min": 0.8199000000000001,
+          "max": 0.8609
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 2.493820451118727,
+          "min": 2.432379915072058,
+          "max": 2.5394488292645176
+        },
+        "loaded_probe_successes": 1365,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/tcp": {
+        "source_files": [
+          "easytier-core/final/1-easytier-aes-gcm-tcp.json",
+          "easytier-core/final/2-easytier-aes-gcm-tcp.json",
+          "easytier-core/final/3-easytier-aes-gcm-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 4555.727069755326,
+          "min": 4534.984185513931,
+          "max": 4560.727524902786
+        },
+        "rtt_p50_ms": {
+          "median": 0.0549,
+          "min": 0.0541,
+          "max": 0.056100000000000004
+        },
+        "rtt_p95_ms": {
+          "median": 0.0962,
+          "min": 0.0925,
+          "max": 0.1022
+        },
+        "rtt_p99_ms": {
+          "median": 0.162,
+          "min": 0.15109999999999998,
+          "max": 0.1753
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.9871000000000001,
+          "min": 0.9802000000000001,
+          "max": 0.9877
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1799,
+          "min": 1.1475000000000002,
+          "max": 1.1981
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.3663,
+          "min": 1.2547000000000001,
+          "max": 1.3991
+        },
+        "delivery_pct": {
+          "median": 99.6139742171954,
+          "min": 99.17405247437763,
+          "max": 99.63414934186247
+        },
+        "delivery_of_attempted_pct": {
+          "median": 64.88954236571371,
+          "min": 64.45874718038273,
+          "max": 65.18561046724322
+        },
+        "send_failures": {
+          "median": 1517221,
+          "min": 1511583,
+          "max": 1552610
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.5377891987792084,
+          "min": 0.5297913448644314,
+          "max": 0.5431584549229248
+        },
+        "loaded_probe_successes": 924,
+        "loaded_probe_failures": 264,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/udp": {
+        "source_files": [
+          "easytier-core/final/1-easytier-aes-gcm-udp.json",
+          "easytier-core/final/2-easytier-aes-gcm-udp.json",
+          "easytier-core/final/3-easytier-aes-gcm-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 1343.2703833641278,
+          "min": 1329.3814144831804,
+          "max": 1348.3755913054538
+        },
+        "rtt_p50_ms": {
+          "median": 0.056100000000000004,
+          "min": 0.0539,
+          "max": 0.0562
+        },
+        "rtt_p95_ms": {
+          "median": 0.0932,
+          "min": 0.0915,
+          "max": 0.0945
+        },
+        "rtt_p99_ms": {
+          "median": 0.1704,
+          "min": 0.163,
+          "max": 0.18239999999999998
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.4791000000000003,
+          "min": 3.4762,
+          "max": 3.5333
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.8314999999999997,
+          "min": 3.7641,
+          "max": 3.8314999999999997
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.9395999999999995,
+          "min": 3.9191,
+          "max": 4.0542
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 99.99951869624438,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 18.821725720843492,
+          "min": 18.40883476633659,
+          "max": 18.923516322073596
+        },
+        "send_failures": {
+          "median": 3621720,
+          "min": 3611419,
+          "max": 3683452
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.7900136309890518,
+          "min": 1.7745142513043,
+          "max": 1.7948381107194464
+        },
+        "loaded_probe_successes": 258,
+        "loaded_probe_failures": 1037,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/tcp": {
+        "source_files": [
+          "easytier-core/final/1-easytier-chacha20-tcp.json",
+          "easytier-core/final/2-easytier-chacha20-tcp.json",
+          "easytier-core/final/3-easytier-chacha20-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 4601.897841311851,
+          "min": 4598.374823632623,
+          "max": 4636.310819443668
+        },
+        "rtt_p50_ms": {
+          "median": 0.0539,
+          "min": 0.053399999999999996,
+          "max": 0.054599999999999996
+        },
+        "rtt_p95_ms": {
+          "median": 0.08610000000000001,
+          "min": 0.085,
+          "max": 0.09040000000000001
+        },
+        "rtt_p99_ms": {
+          "median": 0.13520000000000001,
+          "min": 0.12320000000000002,
+          "max": 0.1538
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.9838,
+          "min": 0.9692999999999999,
+          "max": 0.9840999999999999
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1863,
+          "min": 1.1046,
+          "max": 1.2241000000000002
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.3055,
+          "min": 1.1666,
+          "max": 1.3933
+        },
+        "delivery_pct": {
+          "median": 99.78427256848825,
+          "min": 99.70609328443095,
+          "max": 99.89719975297614
+        },
+        "delivery_of_attempted_pct": {
+          "median": 88.0170631758956,
+          "min": 87.80911221799003,
+          "max": 88.79619723668995
+        },
+        "send_failures": {
+          "median": 391664,
+          "min": 354288,
+          "max": 393212
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.5339700522050628,
+          "min": 0.5300798263242973,
+          "max": 0.5417623664695368
+        },
+        "loaded_probe_successes": 871,
+        "loaded_probe_failures": 141,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/udp": {
+        "source_files": [
+          "easytier-core/final/1-easytier-chacha20-udp.json",
+          "easytier-core/final/2-easytier-chacha20-udp.json",
+          "easytier-core/final/3-easytier-chacha20-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 1350.1445209048982,
+          "min": 1347.787912985481,
+          "max": 1354.1569931752058
+        },
+        "rtt_p50_ms": {
+          "median": 0.0553,
+          "min": 0.0524,
+          "max": 0.0558
+        },
+        "rtt_p95_ms": {
+          "median": 0.0818,
+          "min": 0.0787,
+          "max": 0.08670000000000001
+        },
+        "rtt_p99_ms": {
+          "median": 0.14889999999999998,
+          "min": 0.12530000000000002,
+          "max": 0.1547
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.4105,
+          "min": 3.3958,
+          "max": 3.4133
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.707,
+          "min": 3.6277000000000004,
+          "max": 3.7166
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.8191,
+          "min": 3.7991,
+          "max": 4.0004
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 25.032879174945595,
+          "min": 24.939799117290498,
+          "max": 25.180608591885438
+        },
+        "send_failures": {
+          "median": 2535448,
+          "min": 2507946,
+          "max": 2536050
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.7441968704235982,
+          "min": 1.7239159165171896,
+          "max": 1.7763399564391613
+        },
+        "loaded_probe_successes": 339,
+        "loaded_probe_failures": 935,
+        "idle_rtt_successes": 3000
+      }
+    },
+    "paced": {
+      "d2d/noise/tcp": {
+        "source_files": [
+          "easytier-core/paced/1-d2d-noise-tcp.json",
+          "easytier-core/paced/2-d2d-noise-tcp.json",
+          "easytier-core/paced/3-d2d-noise-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 416.46021570362217,
+          "min": 416.44143651541435,
+          "max": 416.4991391773754
+        },
+        "rtt_p50_ms": {
+          "median": 0.0537,
+          "min": 0.0537,
+          "max": 0.054200000000000005
+        },
+        "rtt_p95_ms": {
+          "median": 0.09809999999999999,
+          "min": 0.0974,
+          "max": 0.1061
+        },
+        "rtt_p99_ms": {
+          "median": 0.18100000000000002,
+          "min": 0.1761,
+          "max": 0.1946
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.1436,
+          "min": 0.1421,
+          "max": 0.1684
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.2833,
+          "min": 0.255,
+          "max": 0.3935
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.4014,
+          "min": 0.3942,
+          "max": 0.6166
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.10625283200725,
+          "min": 0.8750022400057345,
+          "max": 1.3937535680091342
+        },
+        "loaded_probe_successes": 1315,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "d2d/noise/udp": {
+        "source_files": [
+          "easytier-core/paced/1-d2d-noise-udp.json",
+          "easytier-core/paced/2-d2d-noise-udp.json",
+          "easytier-core/paced/3-d2d-noise-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 416.4667601805675,
+          "min": 416.4345848106837,
+          "max": 416.50421849880564
+        },
+        "rtt_p50_ms": {
+          "median": 0.046,
+          "min": 0.0449,
+          "max": 0.0541
+        },
+        "rtt_p95_ms": {
+          "median": 0.1021,
+          "min": 0.08739999999999999,
+          "max": 0.1116
+        },
+        "rtt_p99_ms": {
+          "median": 0.1709,
+          "min": 0.1405,
+          "max": 0.2085
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.5385,
+          "min": 0.45370000000000005,
+          "max": 0.5396
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.9363,
+          "min": 0.8204,
+          "max": 1.0125
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.2186000000000001,
+          "min": 1.0332,
+          "max": 1.221
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 2.5631364780502297,
+          "min": 2.4946760237400123,
+          "max": 2.693756896017654
+        },
+        "loaded_probe_successes": 1316,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/tcp": {
+        "source_files": [
+          "easytier-core/paced/1-easytier-aes-gcm-tcp.json",
+          "easytier-core/paced/2-easytier-aes-gcm-tcp.json",
+          "easytier-core/paced/3-easytier-aes-gcm-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 416.4383842768987,
+          "min": 416.39692177072,
+          "max": 416.4581657191305
+        },
+        "rtt_p50_ms": {
+          "median": 0.059,
+          "min": 0.0575,
+          "max": 0.0655
+        },
+        "rtt_p95_ms": {
+          "median": 0.1103,
+          "min": 0.1052,
+          "max": 0.1241
+        },
+        "rtt_p99_ms": {
+          "median": 0.18139999999999998,
+          "min": 0.1789,
+          "max": 0.1953
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.3608,
+          "min": 0.3281,
+          "max": 0.3769
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.5843,
+          "min": 0.5398999999999999,
+          "max": 0.6728
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.6908,
+          "min": 0.6132000000000001,
+          "max": 0.8925
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.6002228027043639,
+          "min": 0.45630723918008276,
+          "max": 0.6687517120043828
+        },
+        "loaded_probe_successes": 1306,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/udp": {
+        "source_files": [
+          "easytier-core/paced/1-easytier-aes-gcm-udp.json",
+          "easytier-core/paced/2-easytier-aes-gcm-udp.json",
+          "easytier-core/paced/3-easytier-aes-gcm-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 416.4879262506615,
+          "min": 416.41855968946425,
+          "max": 416.5300125387518
+        },
+        "rtt_p50_ms": {
+          "median": 0.0569,
+          "min": 0.0559,
+          "max": 0.0575
+        },
+        "rtt_p95_ms": {
+          "median": 0.0864,
+          "min": 0.0841,
+          "max": 0.0888
+        },
+        "rtt_p99_ms": {
+          "median": 0.1494,
+          "min": 0.14579999999999999,
+          "max": 0.1673
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.1078,
+          "min": 0.0974,
+          "max": 0.1219
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.4316,
+          "min": 0.3484,
+          "max": 0.5583
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.6364,
+          "min": 0.5855,
+          "max": 0.675
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.6375041920107316,
+          "min": 1.5500039680101583,
+          "max": 1.6437542080107725
+        },
+        "loaded_probe_successes": 1338,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/tcp": {
+        "source_files": [
+          "easytier-core/paced/1-easytier-chacha20-tcp.json",
+          "easytier-core/paced/2-easytier-chacha20-tcp.json",
+          "easytier-core/paced/3-easytier-chacha20-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 416.42508567991615,
+          "min": 416.388881828766,
+          "max": 416.4287628307895
+        },
+        "rtt_p50_ms": {
+          "median": 0.0597,
+          "min": 0.0584,
+          "max": 0.06160000000000001
+        },
+        "rtt_p95_ms": {
+          "median": 0.1059,
+          "min": 0.0988,
+          "max": 0.1224
+        },
+        "rtt_p99_ms": {
+          "median": 0.162,
+          "min": 0.14320000000000002,
+          "max": 0.1905
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.3635,
+          "min": 0.3187,
+          "max": 0.3845
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.5963,
+          "min": 0.5658,
+          "max": 0.6494
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.7026,
+          "min": 0.6756000000000001,
+          "max": 0.9757
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 0.7002599364884246,
+          "min": 0.618751584004055,
+          "max": 0.7814440481860456
+        },
+        "loaded_probe_successes": 1299,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/udp": {
+        "source_files": [
+          "easytier-core/paced/1-easytier-chacha20-udp.json",
+          "easytier-core/paced/2-easytier-chacha20-udp.json",
+          "easytier-core/paced/3-easytier-chacha20-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 416.41171853619784,
+          "min": 416.36449907308696,
+          "max": 416.44704120235644
+        },
+        "rtt_p50_ms": {
+          "median": 0.0555,
+          "min": 0.0539,
+          "max": 0.0592
+        },
+        "rtt_p95_ms": {
+          "median": 0.1002,
+          "min": 0.091,
+          "max": 0.1031
+        },
+        "rtt_p99_ms": {
+          "median": 0.1679,
+          "min": 0.15259999999999999,
+          "max": 0.2206
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.1052,
+          "min": 0.1042,
+          "max": 0.1105
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.4469,
+          "min": 0.40299999999999997,
+          "max": 0.4878
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.7033999999999999,
+          "min": 0.6216,
+          "max": 0.8516
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 1.825228956720331,
+          "min": 1.8069207289745954,
+          "max": 1.8625047680122062
+        },
+        "loaded_probe_successes": 1333,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      }
+    },
+    "small": {
+      "d2d/noise/tcp": {
+        "source_files": [
+          "easytier-core/small/1-d2d-noise-tcp.json",
+          "easytier-core/small/2-d2d-noise-tcp.json",
+          "easytier-core/small/3-d2d-noise-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 268.81240413727863,
+          "min": 260.1716884719524,
+          "max": 269.5251686683071
+        },
+        "rtt_p50_ms": {
+          "median": 0.0554,
+          "min": 0.054599999999999996,
+          "max": 0.0564
+        },
+        "rtt_p95_ms": {
+          "median": 0.09849999999999999,
+          "min": 0.087,
+          "max": 0.10830000000000001
+        },
+        "rtt_p99_ms": {
+          "median": 0.15510000000000002,
+          "min": 0.15239999999999998,
+          "max": 0.1837
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.1402,
+          "min": 0.1351,
+          "max": 0.2212
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.3684,
+          "min": 0.31179999999999997,
+          "max": 0.8807
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 0.6690999999999999,
+          "min": 0.5705,
+          "max": 1.3149
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 12.155812178446514,
+          "min": 12.065101606379335,
+          "max": 12.590486630415818
+        },
+        "loaded_probe_successes": 1363,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "d2d/noise/udp": {
+        "source_files": [
+          "easytier-core/small/1-d2d-noise-udp.json",
+          "easytier-core/small/2-d2d-noise-udp.json",
+          "easytier-core/small/3-d2d-noise-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 48.18762020134854,
+          "min": 46.74553437668444,
+          "max": 53.97004785349415
+        },
+        "rtt_p50_ms": {
+          "median": 0.045000000000000005,
+          "min": 0.0446,
+          "max": 0.048900000000000006
+        },
+        "rtt_p95_ms": {
+          "median": 0.09000000000000001,
+          "min": 0.08339999999999999,
+          "max": 0.1
+        },
+        "rtt_p99_ms": {
+          "median": 0.1438,
+          "min": 0.1271,
+          "max": 0.1678
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.3882,
+          "min": 0.364,
+          "max": 0.3946
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 0.7567,
+          "min": 0.4956,
+          "max": 0.823
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.0242,
+          "min": 0.8761,
+          "max": 1.173
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "send_failures": {
+          "median": 0,
+          "min": 0,
+          "max": 0
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 41.002689375079036,
+          "min": 40.68650199738846,
+          "max": 44.659979081969674
+        },
+        "loaded_probe_successes": 1363,
+        "loaded_probe_failures": 0,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/tcp": {
+        "source_files": [
+          "easytier-core/small/1-easytier-aes-gcm-tcp.json",
+          "easytier-core/small/2-easytier-aes-gcm-tcp.json",
+          "easytier-core/small/3-easytier-aes-gcm-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 271.5143331589145,
+          "min": 269.5596742264109,
+          "max": 271.5418633278064
+        },
+        "rtt_p50_ms": {
+          "median": 0.0573,
+          "min": 0.0573,
+          "max": 0.0586
+        },
+        "rtt_p95_ms": {
+          "median": 0.093,
+          "min": 0.0842,
+          "max": 0.1118
+        },
+        "rtt_p99_ms": {
+          "median": 0.17129999999999998,
+          "min": 0.1189,
+          "max": 0.1861
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.8936000000000001,
+          "min": 0.8913,
+          "max": 0.9022
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1303,
+          "min": 1.0937,
+          "max": 1.1329
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 1.3834,
+          "min": 1.3528,
+          "max": 1.6146
+        },
+        "delivery_pct": {
+          "median": 99.93577499326344,
+          "min": 99.91660774077499,
+          "max": 99.9921457991021
+        },
+        "delivery_of_attempted_pct": {
+          "median": 63.95458163166865,
+          "min": 63.66235444123488,
+          "max": 64.45046720493514
+        },
+        "send_failures": {
+          "median": 1791402,
+          "min": 1755294,
+          "max": 1800780
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 8.859682221562418,
+          "min": 8.7702877479762,
+          "max": 8.938318766571351
+        },
+        "loaded_probe_successes": 947,
+        "loaded_probe_failures": 403,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/aes-gcm/udp": {
+        "source_files": [
+          "easytier-core/small/1-easytier-aes-gcm-udp.json",
+          "easytier-core/small/2-easytier-aes-gcm-udp.json",
+          "easytier-core/small/3-easytier-aes-gcm-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 73.47268324045135,
+          "min": 72.45986362756126,
+          "max": 73.61442497469805
+        },
+        "rtt_p50_ms": {
+          "median": 0.0558,
+          "min": 0.055099999999999996,
+          "max": 0.0563
+        },
+        "rtt_p95_ms": {
+          "median": 0.0915,
+          "min": 0.0795,
+          "max": 0.0989
+        },
+        "rtt_p99_ms": {
+          "median": 0.13549999999999998,
+          "min": 0.1347,
+          "max": 0.1666
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.4331,
+          "min": 3.4257,
+          "max": 3.4794
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.7815000000000003,
+          "min": 3.646,
+          "max": 3.8356000000000003
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.8543000000000003,
+          "min": 3.6994,
+          "max": 3.8936
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 16.660363561040217,
+          "min": 16.42347931947716,
+          "max": 16.897256808241323
+        },
+        "send_failures": {
+          "median": 4248668,
+          "min": 4243851,
+          "max": 4382726
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 32.64305477612727,
+          "min": 32.138984582004824,
+          "max": 33.092077043950184
+        },
+        "loaded_probe_successes": 206,
+        "loaded_probe_failures": 1104,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/tcp": {
+        "source_files": [
+          "easytier-core/small/1-easytier-chacha20-tcp.json",
+          "easytier-core/small/2-easytier-chacha20-tcp.json",
+          "easytier-core/small/3-easytier-chacha20-tcp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 275.2227323513665,
+          "min": 266.4504181301533,
+          "max": 277.4419525158716
+        },
+        "rtt_p50_ms": {
+          "median": 0.057800000000000004,
+          "min": 0.0576,
+          "max": 0.0594
+        },
+        "rtt_p95_ms": {
+          "median": 0.0921,
+          "min": 0.0848,
+          "max": 0.0963
+        },
+        "rtt_p99_ms": {
+          "median": 0.1407,
+          "min": 0.1209,
+          "max": 0.1437
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 0.8735999999999999,
+          "min": 0.8681,
+          "max": 0.9056
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 1.1315,
+          "min": 1.0740999999999998,
+          "max": 1.138
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 2.1421,
+          "min": 1.4344,
+          "max": 2.2469
+        },
+        "delivery_pct": {
+          "median": 99.95754912836276,
+          "min": 99.94634688673662,
+          "max": 99.9717026822592
+        },
+        "delivery_of_attempted_pct": {
+          "median": 69.89465610483256,
+          "min": 68.5257779642333,
+          "max": 70.08086090751759
+        },
+        "send_failures": {
+          "median": 1388100,
+          "min": 1386818,
+          "max": 1433565
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 8.82924262861369,
+          "min": 8.552024596312956,
+          "max": 9.009421457439386
+        },
+        "loaded_probe_successes": 1091,
+        "loaded_probe_failures": 255,
+        "idle_rtt_successes": 3000
+      },
+      "easytier/chacha20/udp": {
+        "source_files": [
+          "easytier-core/small/1-easytier-chacha20-udp.json",
+          "easytier-core/small/2-easytier-chacha20-udp.json",
+          "easytier-core/small/3-easytier-chacha20-udp.json"
+        ],
+        "trials": 3,
+        "receive_goodput_mbps": {
+          "median": 72.71073205969994,
+          "min": 72.40386274018302,
+          "max": 73.15040646477723
+        },
+        "rtt_p50_ms": {
+          "median": 0.056,
+          "min": 0.0555,
+          "max": 0.0574
+        },
+        "rtt_p95_ms": {
+          "median": 0.0965,
+          "min": 0.0857,
+          "max": 0.1086
+        },
+        "rtt_p99_ms": {
+          "median": 0.16,
+          "min": 0.13770000000000002,
+          "max": 0.17809999999999998
+        },
+        "loaded_rtt_p50_ms": {
+          "median": 3.4396999999999998,
+          "min": 3.4080999999999997,
+          "max": 3.4426
+        },
+        "loaded_rtt_p95_ms": {
+          "median": 3.7231,
+          "min": 3.6165,
+          "max": 3.8080000000000003
+        },
+        "loaded_rtt_p99_ms": {
+          "median": 3.8145000000000002,
+          "min": 3.654,
+          "max": 7.3629999999999995
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "delivery_of_attempted_pct": {
+          "median": 17.965762075640964,
+          "min": 17.725947702689293,
+          "max": 17.972407701011576
+        },
+        "send_failures": {
+          "median": 3891783,
+          "min": 3874091,
+          "max": 3979563
+        },
+        "cpu_seconds_per_gbit": {
+          "median": 32.97695735384184,
+          "min": 32.968811022141296,
+          "max": 32.99497773129017
+        },
+        "loaded_probe_successes": 242,
+        "loaded_probe_failures": 1057,
+        "idle_rtt_successes": 3000
+      }
+    }
+  },
+  "aggregation": "median of three trial metrics; range is min-max, not confidence interval",
+  "topology": "two instances, one Windows process, loopback sockets, memory TUN seams",
+  "public_nat_trials": 0
+}

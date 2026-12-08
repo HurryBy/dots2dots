@@ -1,0 +1,14 @@
+{
+  "automatic_admission": true,
+  "duration_seconds": 5.7315145,
+  "lost": 0,
+  "payload_bytes": 1200,
+  "private_token_supplied": false,
+  "received_ipv4_packets": 40,
+  "relay": "wss://dots2dots-relay.hurryos.workers.dev",
+  "round_trips": 20,
+  "rtt_p50_ms": 283.5412,
+  "rtt_p95_ms": 316.72869999999995,
+  "scope": "Two local instances via real public WSS relay; each complete IPv4 packet verified byte-for-byte; functional test, not throughput capacity.",
+  "transport": "relay_wss"
+}

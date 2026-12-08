@@ -1,0 +1,337 @@
+{
+  "version": "0.1.2",
+  "date": "2026-12-05",
+  "timezone": "Asia/Shanghai",
+  "rust_tests_passed": 34,
+  "rust_test_names": [
+    "discovery::tests::public_candidates_are_not_starved_by_lan_interfaces",
+    "discovery::tests::peer_mapping_window_is_bounded_and_covers_both_directions",
+    "punch::tests::plan_cannot_expand_to_unadvertised_hosts_or_unbounded_ports",
+    "nat::tests::classification_requires_distinct_destinations",
+    "network_tests::relay_access_token_is_enforced",
+    "network_tests::different_passwords_cannot_discover_or_route_each_other",
+    "network_tests::udp_observed_source_port_replaces_stale_candidate",
+    "network_tests::tcp_burst_keeps_route_and_delivers_unique_packets",
+    "network_tests::dual_address_dependent_nat_with_port_filter_uses_socket_array",
+    "network_tests::loss_of_all_direct_paths_falls_back_and_recovers",
+    "benchmark::tests::all_six_transports_deliver_authenticated_payloads",
+    "network_tests::discovery_settles_and_stops_alternate_measurements",
+    "address::tests::expiry_and_policy_conflicts",
+    "carrier::tests::rejects_truncation_nesting_and_packet_count_overflow",
+    "path::tests::loss_can_outweigh_a_low_rtt",
+    "config::tests::rejects_invalid_network_and_pool",
+    "address::tests::leases_are_unique_and_static_is_reserved",
+    "carrier::tests::preserves_all_frames_and_single_packet_wire_compatibility",
+    "crypto::tests::relay_tokens_and_payload_are_bound",
+    "path::tests::cached_route_rejects_failures_expiry_and_forced_mismatch",
+    "config::tests::normalizes_relay",
+    "crypto::tests::wrong_password_and_identity_fail",
+    "path::tests::prefers_fast_path_but_falls_back_on_failure",
+    "stun::tests::behavior_request_and_other_address_are_bounded",
+    "path::tests::repaired_link_needs_three_fresh_successes",
+    "replay::tests::reorder_duplicate_and_large_jump",
+    "crypto::tests::header_and_ciphertext_are_authenticated",
+    "replay::tests::window_crossing_keeps_recent_packets",
+    "crypto::tests::accelerated_sessions_interoperate_with_original_resolver",
+    "stun::tests::accepts_legacy_mapped_and_prefers_xor_when_both_exist",
+    "path::tests::selected_path_is_frozen_until_failure_or_explicit_rediscovery",
+    "stun::tests::decodes_rfc_mapping_and_rejects_wrong_transaction",
+    "crypto::tests::duplex_reorder_replay_tampering",
+    "frame::tests::arbitrary_input_never_panics"
+  ],
+  "workers_tests_passed": 17,
+  "frontend_tests_passed": 5,
+  "workers_validation_version": "0.1.1",
+  "workers_unchanged_for_release": true,
+  "workers_typecheck": "passed",
+  "workers_deploy_dry_run": "passed",
+  "workers_cloud_deployed": true,
+  "workers_cloud_evidence": {
+    "date": "2026-12-05",
+    "relay_url": "wss://dots2dots-relay.hurryos.workers.dev",
+    "health": {
+      "status": 200,
+      "body": "{\"service\":\"Dots2Dots Workers relay\",\"protocol\":1,\"transport\":\"wss\",\"direct_udp\":\"client-to-client\"}",
+      "automatic_ticket_present": false
+    },
+    "anonymous": {
+      "status": 401,
+      "body": "Automatic client admission required",
+      "automatic_ticket_present": true
+    },
+    "invalid_token": {
+      "status": 401,
+      "body": "Invalid or expired admission",
+      "automatic_ticket_present": false
+    },
+    "automatic_admission": true,
+    "compatibility_date": "2026-11-01",
+    "max_peers": 128,
+    "bytes_per_second": 4194304,
+    "admission_ticket_seconds": 120,
+    "admission_attempts_per_ip_per_minute": 30,
+    "durable_object_class": "NetworkRoom",
+    "durable_object_storage": "sqlite",
+    "relay_token_binding": "server-side secret_text",
+    "workers_dev_enabled": true,
+    "preview_urls_enabled": false,
+    "deployed_bundle_sha256": "c4ec71e026a3bf8af201831f8220952c255c4375ebadb5c9f775210eae2a4e39"
+  },
+  "workers_cloud_paced_measurement": {
+    "implementation": "d2d",
+    "version": "0.1.0",
+    "reference_revision": null,
+    "transport": "relay_wss",
+    "crypto": "Noise IKpsk2 / ChaCha20-Poly1305",
+    "runtime_threads": 4,
+    "send_concurrency": 32,
+    "payload_bytes": 1200,
+    "offered_mbps": 1.0,
+    "rtt_samples": 20,
+    "rtt_timeouts": 0,
+    "rtt_p50_ms": 509.1267,
+    "rtt_p95_ms": 518.0475,
+    "rtt_p99_ms": 519.6313,
+    "loaded_rtt_samples": 10,
+    "loaded_rtt_timeouts": 0,
+    "loaded_rtt_p50_ms": 512.918,
+    "loaded_rtt_p95_ms": 659.4825,
+    "loaded_rtt_p99_ms": 659.4825,
+    "sent_packets": 544,
+    "attempted_packets": 544,
+    "delivery_of_attempted_pct": 100.0,
+    "sampled_encrypted_udp_frames": 0,
+    "sampled_clear_udp_frames": 0,
+    "received_unique_packets": 544,
+    "duplicates": 0,
+    "send_failures": 0,
+    "delivery_pct": 100.0,
+    "send_seconds": 5.2249796,
+    "measurement_seconds": 10.2262802,
+    "receive_goodput_mbps": 0.5106842270955964,
+    "process_cpu_seconds": 0.109375,
+    "cpu_seconds_per_gbit": 20.943435968137255,
+    "unix_timestamp": 1796465743,
+    "notes": [
+      "Single shared harness: complete IPv4 packets, real loopback sockets, configurable warmups, identical sender, payloads, concurrency, receiver sequence bitmap and timing. Both engines use the same Tokio thread count and release profile.",
+      "EasyTier core source is unmodified. Host adapter supplies only real socket/DNS mechanics and receives IP packets directly at the native TUN seam; routing, peer handshake, encryption, protocol framing and internal queues are upstream.",
+      "D2D uses its normal engine and memory TUN; EasyTier uses CorePacketPlane and the native packet egress seam. There is no Python/UDP-port-forward/smoltcp gateway in the measurement.",
+      "Two instances share one process. Process CPU includes both nodes and their control tasks. No public NAT, physical NIC, OS TUN or WAN conclusion."
+    ]
+  },
+  "workers_automatic_admission": {
+    "automatic_admission": true,
+    "duration_seconds": 5.7315145,
+    "lost": 0,
+    "payload_bytes": 1200,
+    "private_token_supplied": false,
+    "received_ipv4_packets": 40,
+    "relay": "wss://dots2dots-relay.hurryos.workers.dev",
+    "round_trips": 20,
+    "rtt_p50_ms": 283.5412,
+    "rtt_p95_ms": 316.72869999999995,
+    "scope": "Two local instances via real public WSS relay; each complete IPv4 packet verified byte-for-byte; functional test, not throughput capacity.",
+    "transport": "relay_wss"
+  },
+  "clippy": "not rerun for this release; see historical validation",
+  "rekey_soak": {
+    "a_key_rotations": 1,
+    "b_key_rotations": 1,
+    "duration_seconds": 150.0872896,
+    "lost": 0,
+    "round_trips": 1474,
+    "version": "0.1.1",
+    "rerun_for_release": false
+  },
+  "historical_validation": {
+    "version": "0.1.1",
+    "report": "verification-0.1.1.json",
+    "clippy": "passed with style warnings",
+    "windows_real_tun_test": {
+      "timestamp": 1796469797,
+      "os": "windows",
+      "interface": "Dots2Dots-2",
+      "local_ip": "10.243.99.2",
+      "remote_ip": "10.243.99.3",
+      "ping_success": true,
+      "received_echo_requests": 3,
+      "note": "Real OS ICMP -> real TUN -> D2D/1 over loopback UDP -> memory peer -> encrypted reply -> real TUN -> OS. Temporary interface closed after test."
+    },
+    "windows_native_gui_layout_inspected": true,
+    "android_startup": {
+      "apk": "Dots2Dots-0.1.1-android-arm64-test.apk",
+      "apk_sha256": "1d231005ae037789560f8d2674092e1ecbd985089e016fda24792abde384c462",
+      "version": "0.1.1",
+      "version_code": 1001,
+      "device_kind": "emulator",
+      "android_release": "15",
+      "android_api": "35",
+      "supported_abis": "x86_64,arm64-v8a,x86",
+      "webview": "Current WebView package (name, version): (com.android.webview, 110.0.5481.154.1)",
+      "cold_starts": [
+        {
+          "attempt": 1,
+          "process_alive": true,
+          "activity_resumed": true,
+          "launch_status_ok": true
+        },
+        {
+          "attempt": 2,
+          "process_alive": true,
+          "activity_resumed": true,
+          "launch_status_ok": true
+        },
+        {
+          "attempt": 3,
+          "process_alive": true,
+          "activity_resumed": true,
+          "launch_status_ok": true
+        },
+        {
+          "attempt": 4,
+          "process_alive": true,
+          "activity_resumed": true,
+          "launch_status_ok": true
+        },
+        {
+          "attempt": 5,
+          "process_alive": true,
+          "activity_resumed": true,
+          "launch_status_ok": true
+        }
+      ],
+      "requested_cold_starts": 5,
+      "settle_seconds": 6.0,
+      "main_ui_rendered": true,
+      "displayed_version_matches_package": true,
+      "background_return_same_process": true,
+      "new_application_crash": false,
+      "passed": true,
+      "scope": "Signed minified release APK; process and resumed activity after each cold start. Does not prove VPN/data-plane or physical-device coverage."
+    }
+  },
+  "windows": {
+    "binaries": {
+      "Dots2Dots.exe": {
+        "sha256": "298882ebeef6a4baf5c873ee4d66483831315c6989d8740be8a1cbe1822725f9",
+        "bytes": 16458240
+      },
+      "d2d.exe": {
+        "sha256": "c33d945a9362f1980e18322f30d688dc03e91c7258f4e6a9843fbfa7e15f5194",
+        "bytes": 9600000
+      }
+    },
+    "native_gui_layout_inspected": false,
+    "real_tun_tested": false,
+    "gui_requires_administrator": true,
+    "cli_no_tun_diagnostic": {
+      "state": "online",
+      "nat": "unknown",
+      "nat_label": "未知 / STUN 未响应",
+      "nat_detail": "未取得足够的公网 UDP 观测；不能据此判定 UDP 完全不可用。",
+      "public_udp_candidates": 0,
+      "discovery_diagnostic": "未取得公网 UDP 映射：请检查网络是否允许 UDP、代理/TUN 的 UDP 转发及 STUN 可达性；当前仍可使用中继",
+      "version": "0.1.2",
+      "cli_sha256": "c33d945a9362f1980e18322f30d688dc03e91c7258f4e6a9843fbfa7e15f5194",
+      "scope": "One current Windows no-TUN client through the deployed Workers relay; no remote peer and no public NAT success trial."
+    }
+  },
+  "linux": {
+    "build_and_elf_verified": true,
+    "runtime_tested": false,
+    "binaries": {
+      "gui": {
+        "machine": 62,
+        "interpreter": "/lib64/ld-linux-x86-64.so.2",
+        "needed_libraries": [
+          "libgdk-3.so.0",
+          "libgdk_pixbuf-2.0.so.0",
+          "libgobject-2.0.so.0",
+          "libglib-2.0.so.0",
+          "libcairo.so.2",
+          "libdbus-1.so.3",
+          "libwebkit2gtk-4.1.so.0",
+          "libgtk-3.so.0",
+          "libsoup-3.0.so.0",
+          "libgio-2.0.so.0",
+          "libjavascriptcoregtk-4.1.so.0",
+          "libm.so.6",
+          "libc.so.6",
+          "ld-linux-x86-64.so.2"
+        ],
+        "load_alignment_bytes": [
+          4096
+        ],
+        "sha256": "20106e48fef2e92ff0a753525dbf894dc8151c9eeed6acedd68fbed900e71731"
+      },
+      "cli": {
+        "machine": 62,
+        "interpreter": "/lib64/ld-linux-x86-64.so.2",
+        "needed_libraries": [
+          "libm.so.6",
+          "libc.so.6",
+          "ld-linux-x86-64.so.2"
+        ],
+        "load_alignment_bytes": [
+          4096
+        ],
+        "sha256": "61cbe4feca72c9c3b8fb473a115b086aa7f94ebb0576669cba44c81fcc29cb66"
+      },
+      "static_cli": {
+        "machine": 62,
+        "interpreter": null,
+        "needed_libraries": [],
+        "load_alignment_bytes": [
+          4096
+        ],
+        "sha256": "a126a804ab8c6dd48173b394e12db264d73153d80a8d7ba4fd70cd29ff64e0a7"
+      }
+    }
+  },
+  "android": {
+    "file": "Dots2Dots-0.1.2-android-arm64-test.apk",
+    "version": "0.1.2",
+    "apk_sha256": "d0048610a8591c32efcfa6fdb856dad747c8e216ffa91a470bc7681d24bb5f60",
+    "min_sdk": 24,
+    "target_sdk": 35,
+    "abi": "arm64-v8a",
+    "elf": {
+      "machine": 183,
+      "interpreter": null,
+      "needed_libraries": [
+        "libandroid.so",
+        "libdl.so",
+        "liblog.so",
+        "libm.so",
+        "libc.so"
+      ],
+      "load_alignment_bytes": [
+        16384
+      ],
+      "sha256": "3c3921ed6596c488a53e2fc229661205ea9d8079c3b7e154693f324dda3cf1be"
+    },
+    "signature_v2": true,
+    "signature_v3": true,
+    "signing_identity": "local test build",
+    "zip_alignment_16k_verified": true,
+    "vpn_service_in_binary_manifest": true,
+    "licenses_embedded": true,
+    "runtime_tested": false,
+    "runtime_scope": "Build, signature and package inspection only; 0.1.1 startup evidence is historical",
+    "physical_device_tested": false,
+    "vpn_runtime_tested": false,
+    "startup_evidence": null
+  },
+  "public_nat_trial_count": 0,
+  "dual_nat_fixture": {
+    "passed": true,
+    "mapping": "address-dependent, sequential ports on both sides",
+    "filtering": "address-and-port-dependent on both sides",
+    "scope": "Test-only UDP boundary adapter with real external sockets; normal encrypted engine and punch plan; no random APDM/public network/upstream parity claim"
+  },
+  "notes": [
+    "This release reran targeted Rust/frontend tests and rebuilt Windows/Linux/Android. Prior GUI, real-TUN, Android startup, rekey soak and Clippy results are explicitly historical.",
+    "The real-socket translated-source-port fixture is not a cross-network NAT success dataset. The local no-TUN client reached the public relay but obtained no STUN mapping.",
+    "Unchanged Workers 0.1.1 validation is retained. Performance numbers remain 0.1.0 historical data in runs/ and summary.json."
+  ]
+}

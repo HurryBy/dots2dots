@@ -1,0 +1,3 @@
+{$D2D_DOMAIN} {
+    reverse_proxy relay:29800
+}

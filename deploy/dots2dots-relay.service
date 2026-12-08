@@ -1,0 +1,21 @@
+[Unit]
+Description=Dots2Dots encrypted rendezvous and relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/dots2dots/relay.env
+ExecStart=/opt/dots2dots/d2d relay --listen 127.0.0.1:29800 --udp 0.0.0.0:29801 --quic 0.0.0.0:29802
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

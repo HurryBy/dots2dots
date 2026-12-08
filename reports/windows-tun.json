@@ -1,0 +1,10 @@
+{
+  "timestamp": 1796469797,
+  "os": "windows",
+  "interface": "Dots2Dots-2",
+  "local_ip": "10.243.99.2",
+  "remote_ip": "10.243.99.3",
+  "ping_success": true,
+  "received_echo_requests": 3,
+  "note": "Real OS ICMP -> real TUN -> D2D/1 over loopback UDP -> memory peer -> encrypted reply -> real TUN -> OS. Temporary interface closed after test."
+}

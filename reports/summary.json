@@ -1,0 +1,1285 @@
+{
+  "date": "2026-12-05",
+  "timezone": "Asia/Shanghai",
+  "environment": {
+    "go": "go version go1.27.0 windows/amd64",
+    "os": "Microsoft Windows 11 专业版",
+    "cpu": "Intel(R) Core(TM) i5-14600KF",
+    "timezone": "Asia/Shanghai",
+    "node": "v24.19.0",
+    "notes": [
+      "Shared development host; project builds and benchmarks are serialized. Other applications were not stopped.",
+      "Loopback tests do not include a physical network adapter, WAN or public NAT."
+    ],
+    "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "physical_cores": 14,
+    "logical_processors": 20,
+    "os_version": "10.0.26100",
+    "architecture": "64 位",
+    "python": "Python 3.12.10",
+    "client_date": "2026-12-05",
+    "memory_gib": 31.79
+  },
+  "method": {
+    "repetitions": 3,
+    "rtt_ipv4_bytes": 64,
+    "rtt_warmups": 20,
+    "rtt_samples_per_run": 200,
+    "throughput_inner_ipv4_bytes": 1200,
+    "send_seconds": 3,
+    "drain_seconds": 0.35,
+    "os_tun_included": false,
+    "public_nat_trials": 0,
+    "note": "D2D and WireGuard use different runtimes and channel implementations. EasyTier/FastP2P use a separate application-gateway fixture."
+  },
+  "d2d_native": {
+    "aggregation": "median of three independently executed trials; quantiles are per-trial quantiles, not a pooled quantile",
+    "source_files": [
+      "runs-final/d2d-native-1.json",
+      "runs-final/d2d-native-2.json",
+      "runs-final/d2d-native-3.json"
+    ],
+    "comparisons": [
+      {
+        "transport": "udp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 730.1644723377703,
+          "min": 728.4496695085046,
+          "max": 757.9702188323,
+          "runs": [
+            757.9702188323,
+            728.4496695085046,
+            730.1644723377703
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.0466,
+          "min": 0.0466,
+          "max": 0.0488,
+          "runs": [
+            0.0466,
+            0.0488,
+            0.0466
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.07669999999999999,
+          "min": 0.0666,
+          "max": 0.1163,
+          "runs": [
+            0.0666,
+            0.1163,
+            0.07669999999999999
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.2026,
+          "min": 0.1373,
+          "max": 0.2314,
+          "runs": [
+            0.2314,
+            0.2026,
+            0.1373
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "quic",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 1020.9881397422191,
+          "min": 974.5656582487702,
+          "max": 1034.0655378625008,
+          "runs": [
+            1020.9881397422191,
+            1034.0655378625008,
+            974.5656582487702
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.0678,
+          "min": 0.058,
+          "max": 0.0691,
+          "runs": [
+            0.058,
+            0.0678,
+            0.0691
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.1072,
+          "min": 0.08399999999999999,
+          "max": 0.1207,
+          "runs": [
+            0.08399999999999999,
+            0.1207,
+            0.1072
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1565,
+          "min": 0.1539,
+          "max": 0.17340000000000003,
+          "runs": [
+            0.1565,
+            0.17340000000000003,
+            0.1539
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "tcp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 2539.491511815585,
+          "min": 2527.7433381138035,
+          "max": 2594.545658029712,
+          "runs": [
+            2594.545658029712,
+            2539.491511815585,
+            2527.7433381138035
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.0571,
+          "min": 0.0562,
+          "max": 0.0575,
+          "runs": [
+            0.0571,
+            0.0562,
+            0.0575
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.0765,
+          "min": 0.0719,
+          "max": 0.095,
+          "runs": [
+            0.0765,
+            0.095,
+            0.0719
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1357,
+          "min": 0.0923,
+          "max": 0.21919999999999998,
+          "runs": [
+            0.21919999999999998,
+            0.1357,
+            0.0923
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "relay_udp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 674.9660961188656,
+          "min": 674.5370001026063,
+          "max": 677.5137300650432,
+          "runs": [
+            677.5137300650432,
+            674.5370001026063,
+            674.9660961188656
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.06899999999999999,
+          "min": 0.06830000000000001,
+          "max": 0.06899999999999999,
+          "runs": [
+            0.06830000000000001,
+            0.06899999999999999,
+            0.06899999999999999
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.1219,
+          "min": 0.0996,
+          "max": 0.1367,
+          "runs": [
+            0.0996,
+            0.1367,
+            0.1219
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1751,
+          "min": 0.1616,
+          "max": 0.19269999999999998,
+          "runs": [
+            0.1616,
+            0.19269999999999998,
+            0.1751
+          ]
+        },
+        "delivery_pct": {
+          "median": 99.7153708214914,
+          "min": 99.70435193945127,
+          "max": 99.7182411519311,
+          "runs": [
+            99.7182411519311,
+            99.7153708214914,
+            99.70435193945127
+          ]
+        }
+      },
+      {
+        "transport": "relay_quic",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 955.9477364595565,
+          "min": 941.3125473020018,
+          "max": 978.8994654924915,
+          "runs": [
+            955.9477364595565,
+            941.3125473020018,
+            978.8994654924915
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.0931,
+          "min": 0.0916,
+          "max": 0.0964,
+          "runs": [
+            0.0964,
+            0.0931,
+            0.0916
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.16,
+          "min": 0.13770000000000002,
+          "max": 0.1915,
+          "runs": [
+            0.16,
+            0.13770000000000002,
+            0.1915
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.283,
+          "min": 0.24580000000000002,
+          "max": 0.2908,
+          "runs": [
+            0.283,
+            0.24580000000000002,
+            0.2908
+          ]
+        },
+        "delivery_pct": {
+          "median": 97.50695353403141,
+          "min": 96.62324920097763,
+          "max": 99.99591388811058,
+          "runs": [
+            97.50695353403141,
+            96.62324920097763,
+            99.99591388811058
+          ]
+        }
+      },
+      {
+        "transport": "relay_tcp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 2606.9500609030065,
+          "min": 1708.755690224085,
+          "max": 2667.1025603993307,
+          "runs": [
+            2667.1025603993307,
+            1708.755690224085,
+            2606.9500609030065
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.1287,
+          "min": 0.1265,
+          "max": 0.1292,
+          "runs": [
+            0.1265,
+            0.1287,
+            0.1292
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.2199,
+          "min": 0.183,
+          "max": 0.2405,
+          "runs": [
+            0.2199,
+            0.2405,
+            0.183
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.29460000000000003,
+          "min": 0.2561,
+          "max": 0.3098,
+          "runs": [
+            0.29460000000000003,
+            0.3098,
+            0.2561
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      }
+    ]
+  },
+  "wireguard_go": {
+    "product": "wireguard-go",
+    "revision": "b3bc704ef0ee21a36298601a9e1e5ff90377ac52",
+    "aggregation": "median of three independently executed trials; quantiles are per-trial quantiles, not a pooled quantile",
+    "source_files": [
+      "runs-final/wireguard-go-1.json",
+      "runs-final/wireguard-go-2.json",
+      "runs-final/wireguard-go-3.json"
+    ],
+    "trials": 3,
+    "rtt_samples_total": 600,
+    "rtt_timeouts_total": 0,
+    "receive_goodput_mbps": {
+      "median": 1085.5032954280387,
+      "min": 1081.405240189764,
+      "max": 1099.6046653517196,
+      "runs": [
+        1081.405240189764,
+        1099.6046653517196,
+        1085.5032954280387
+      ]
+    },
+    "rtt_p50_ms": {
+      "median": 0.0619,
+      "min": 0.0602,
+      "max": 0.0622,
+      "runs": [
+        0.0622,
+        0.0602,
+        0.0619
+      ]
+    },
+    "rtt_p95_ms": {
+      "median": 0.0763,
+      "min": 0.0722,
+      "max": 0.0875,
+      "runs": [
+        0.0722,
+        0.0763,
+        0.0875
+      ]
+    },
+    "rtt_p99_ms": {
+      "median": 0.2042,
+      "min": 0.0917,
+      "max": 0.2127,
+      "runs": [
+        0.2042,
+        0.0917,
+        0.2127
+      ]
+    },
+    "delivery_pct": {
+      "median": 100,
+      "min": 100,
+      "max": 100,
+      "runs": [
+        100,
+        100,
+        100
+      ]
+    }
+  },
+  "workers_local": {
+    "aggregation": "median of three independently executed trials; quantiles are per-trial quantiles, not a pooled quantile",
+    "source_files": [
+      "runs-final/workers-local-1.json",
+      "runs-final/workers-local-2.json",
+      "runs-final/workers-local-3.json"
+    ],
+    "comparisons": [
+      {
+        "transport": "udp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 769.6678117873083,
+          "min": 753.2860438933274,
+          "max": 778.0460280774744,
+          "runs": [
+            778.0460280774744,
+            753.2860438933274,
+            769.6678117873083
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.0478,
+          "min": 0.0461,
+          "max": 0.0491,
+          "runs": [
+            0.0478,
+            0.0461,
+            0.0491
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.09280000000000001,
+          "min": 0.0713,
+          "max": 0.1025,
+          "runs": [
+            0.1025,
+            0.0713,
+            0.09280000000000001
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1578,
+          "min": 0.12760000000000002,
+          "max": 0.1615,
+          "runs": [
+            0.1615,
+            0.1578,
+            0.12760000000000002
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "quic",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 1022.5131938743674,
+          "min": 1021.2868124659689,
+          "max": 1041.449952722231,
+          "runs": [
+            1041.449952722231,
+            1021.2868124659689,
+            1022.5131938743674
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.06849999999999999,
+          "min": 0.0589,
+          "max": 0.07239999999999999,
+          "runs": [
+            0.07239999999999999,
+            0.0589,
+            0.06849999999999999
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.1145,
+          "min": 0.08399999999999999,
+          "max": 0.1698,
+          "runs": [
+            0.1698,
+            0.08399999999999999,
+            0.1145
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1454,
+          "min": 0.10830000000000001,
+          "max": 0.3125,
+          "runs": [
+            0.3125,
+            0.10830000000000001,
+            0.1454
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "tcp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 2600.9362063485332,
+          "min": 2528.5600197922176,
+          "max": 2659.696220989056,
+          "runs": [
+            2659.696220989056,
+            2600.9362063485332,
+            2528.5600197922176
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.0567,
+          "min": 0.0543,
+          "max": 0.056799999999999996,
+          "runs": [
+            0.0567,
+            0.056799999999999996,
+            0.0543
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.0737,
+          "min": 0.0667,
+          "max": 0.0919,
+          "runs": [
+            0.0919,
+            0.0667,
+            0.0737
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1379,
+          "min": 0.1188,
+          "max": 0.1906,
+          "runs": [
+            0.1188,
+            0.1379,
+            0.1906
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "relay_tcp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 9.138081804626129,
+          "min": 8.446291116486975,
+          "max": 12.522895562291785,
+          "runs": [
+            12.522895562291785,
+            9.138081804626129,
+            8.446291116486975
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 1.6514,
+          "min": 1.6456000000000002,
+          "max": 1.7949000000000002,
+          "runs": [
+            1.6514,
+            1.6456000000000002,
+            1.7949000000000002
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 1.9791,
+          "min": 1.8561999999999999,
+          "max": 2.1485,
+          "runs": [
+            1.9791,
+            1.8561999999999999,
+            2.1485
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 2.8930000000000002,
+          "min": 2.3333,
+          "max": 3.9457,
+          "runs": [
+            2.3333,
+            2.8930000000000002,
+            3.9457
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      }
+    ]
+  },
+  "workers_unbatched_baseline": {
+    "aggregation": "median of three independently executed trials; quantiles are per-trial quantiles, not a pooled quantile",
+    "source_files": [
+      "baseline/workers-unbatched-1.json",
+      "baseline/workers-unbatched-2.json",
+      "baseline/workers-unbatched-3.json"
+    ],
+    "comparisons": [
+      {
+        "transport": "udp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 758.7213596099567,
+          "min": 750.9462794929017,
+          "max": 759.5070313153683,
+          "runs": [
+            758.7213596099567,
+            759.5070313153683,
+            750.9462794929017
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.047,
+          "min": 0.0457,
+          "max": 0.0483,
+          "runs": [
+            0.0483,
+            0.0457,
+            0.047
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.06559999999999999,
+          "min": 0.06470000000000001,
+          "max": 0.0753,
+          "runs": [
+            0.06559999999999999,
+            0.06470000000000001,
+            0.0753
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1311,
+          "min": 0.0742,
+          "max": 0.2472,
+          "runs": [
+            0.0742,
+            0.2472,
+            0.1311
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "quic",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 1048.4849084415778,
+          "min": 1037.3538758091795,
+          "max": 1061.2890198064274,
+          "runs": [
+            1048.4849084415778,
+            1037.3538758091795,
+            1061.2890198064274
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.067,
+          "min": 0.0591,
+          "max": 0.07289999999999999,
+          "runs": [
+            0.07289999999999999,
+            0.0591,
+            0.067
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.11309999999999999,
+          "min": 0.1095,
+          "max": 0.1325,
+          "runs": [
+            0.1095,
+            0.1325,
+            0.11309999999999999
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.1594,
+          "min": 0.1395,
+          "max": 0.1978,
+          "runs": [
+            0.1395,
+            0.1594,
+            0.1978
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "tcp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 297.9707157520105,
+          "min": 263.28511408515647,
+          "max": 466.14075210063197,
+          "runs": [
+            297.9707157520105,
+            466.14075210063197,
+            263.28511408515647
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 0.0583,
+          "min": 0.0569,
+          "max": 0.0599,
+          "runs": [
+            0.0583,
+            0.0599,
+            0.0569
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 0.12860000000000002,
+          "min": 0.1126,
+          "max": 0.1313,
+          "runs": [
+            0.1126,
+            0.12860000000000002,
+            0.1313
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 0.2611,
+          "min": 0.1527,
+          "max": 0.2714,
+          "runs": [
+            0.1527,
+            0.2611,
+            0.2714
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      },
+      {
+        "transport": "relay_tcp",
+        "trials": 3,
+        "rtt_samples_total": 600,
+        "rtt_timeouts_total": 0,
+        "receive_goodput_mbps": {
+          "median": 8.310873771134862,
+          "min": 7.554990772829589,
+          "max": 8.3709726004108,
+          "runs": [
+            7.554990772829589,
+            8.310873771134862,
+            8.3709726004108
+          ]
+        },
+        "rtt_p50_ms": {
+          "median": 1.8215,
+          "min": 1.7756,
+          "max": 1.9189,
+          "runs": [
+            1.8215,
+            1.7756,
+            1.9189
+          ]
+        },
+        "rtt_p95_ms": {
+          "median": 2.6113999999999997,
+          "min": 2.2497,
+          "max": 2.7247999999999997,
+          "runs": [
+            2.6113999999999997,
+            2.2497,
+            2.7247999999999997
+          ]
+        },
+        "rtt_p99_ms": {
+          "median": 2.9386,
+          "min": 2.9341,
+          "max": 3.1483000000000003,
+          "runs": [
+            2.9386,
+            2.9341,
+            3.1483000000000003
+          ]
+        },
+        "delivery_pct": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0,
+          "runs": [
+            100.0,
+            100.0,
+            100.0
+          ]
+        }
+      }
+    ]
+  },
+  "easytier_application_gateway": {
+    "product": "EasyTier",
+    "version": "2.6.4",
+    "timestamp": 1796457095,
+    "topology": "two official processes, no OS TUN, UDP application forwarding through an encrypted peer connection",
+    "payload_bytes": 1200,
+    "cases": [
+      {
+        "underlay": "baseline",
+        "status": "ok",
+        "rtt_samples": 200,
+        "rtt_timeouts": 0,
+        "rtt_p50_ms": 0.0304,
+        "rtt_p95_ms": 0.0536,
+        "rtt_p99_ms": 0.1152,
+        "offered_loads": [
+          {
+            "requested_load_mbps": 1.0,
+            "actual_send_mbps": 1.0015100977773026,
+            "sent_packets": 313,
+            "received_unique_packets": 313,
+            "throughput_seconds": 3.000269299998763,
+            "measurement_seconds": 3.3504777000016475,
+            "receive_goodput_mbps": 0.8968273389787141,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 5.0,
+            "actual_send_mbps": 5.001571657757077,
+            "sent_packets": 1563,
+            "received_unique_packets": 1563,
+            "throughput_seconds": 3.000017000002117,
+            "measurement_seconds": 3.350173900002119,
+            "receive_goodput_mbps": 4.47881227896573,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 10.0,
+            "actual_send_mbps": 9.99876815176863,
+            "sent_packets": 3125,
+            "received_unique_packets": 3125,
+            "throughput_seconds": 3.000369599998521,
+            "measurement_seconds": 3.3509047999978065,
+            "receive_goodput_mbps": 8.952805821287324,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 25.0,
+            "actual_send_mbps": 24.995800436753562,
+            "sent_packets": 7812,
+            "received_unique_packets": 7812,
+            "throughput_seconds": 3.0003120000001218,
+            "measurement_seconds": 3.35073790000024,
+            "receive_goodput_mbps": 22.381696879363385,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 50.0,
+            "actual_send_mbps": 49.994718891176916,
+            "sent_packets": 15625,
+            "received_unique_packets": 15625,
+            "throughput_seconds": 3.000316900001053,
+            "measurement_seconds": 3.35071120000066,
+            "receive_goodput_mbps": 44.766615517317774,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 100.0,
+            "actual_send_mbps": 99.98037718471167,
+            "sent_packets": 31250,
+            "received_unique_packets": 31250,
+            "throughput_seconds": 3.000588799997786,
+            "measurement_seconds": 3.351018399996974,
+            "receive_goodput_mbps": 89.52502319899853,
+            "delivery_pct": 100.0
+          }
+        ],
+        "best_measured_load_with_at_least_99pct_delivery": {
+          "requested_load_mbps": 100.0,
+          "actual_send_mbps": 99.98037718471167,
+          "sent_packets": 31250,
+          "received_unique_packets": 31250,
+          "throughput_seconds": 3.000588799997786,
+          "measurement_seconds": 3.351018399996974,
+          "receive_goodput_mbps": 89.52502319899853,
+          "delivery_pct": 100.0
+        }
+      },
+      {
+        "underlay": "udp",
+        "status": "ok",
+        "rtt_samples": 200,
+        "rtt_timeouts": 0,
+        "rtt_p50_ms": 0.1142,
+        "rtt_p95_ms": 0.1536,
+        "rtt_p99_ms": 0.2739,
+        "offered_loads": [
+          {
+            "requested_load_mbps": 1.0,
+            "actual_send_mbps": 1.0015622077194424,
+            "sent_packets": 313,
+            "received_unique_packets": 313,
+            "throughput_seconds": 3.0001131999997597,
+            "measurement_seconds": 3.3505971000013233,
+            "receive_goodput_mbps": 0.8967953801424866,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 5.0,
+            "actual_send_mbps": 5.001443121401022,
+            "sent_packets": 1563,
+            "received_unique_packets": 1563,
+            "throughput_seconds": 3.000094099999842,
+            "measurement_seconds": 3.3501629999991565,
+            "receive_goodput_mbps": 4.478826851112551,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 10.0,
+            "actual_send_mbps": 9.999534688328986,
+            "sent_packets": 3125,
+            "received_unique_packets": 3125,
+            "throughput_seconds": 3.0001395999970555,
+            "measurement_seconds": 3.350455599997076,
+            "receive_goodput_mbps": 8.954006135770365,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 25.0,
+            "actual_send_mbps": 25.001414808428894,
+            "sent_packets": 7814,
+            "received_unique_packets": 5506,
+            "throughput_seconds": 3.000406200000725,
+            "measurement_seconds": 3.3507314000016777,
+            "receive_goodput_mbps": 15.77494394208188,
+            "delivery_pct": 70.46327105195802
+          },
+          {
+            "requested_load_mbps": 50.0,
+            "actual_send_mbps": 49.99595199439573,
+            "sent_packets": 15625,
+            "received_unique_packets": 4209,
+            "throughput_seconds": 3.000242900001467,
+            "measurement_seconds": 3.3503029000021343,
+            "receive_goodput_mbps": 12.060521453142119,
+            "delivery_pct": 26.9376
+          },
+          {
+            "requested_load_mbps": 100.0,
+            "actual_send_mbps": 99.99694009361585,
+            "sent_packets": 31250,
+            "received_unique_packets": 4419,
+            "throughput_seconds": 3.0000918000005186,
+            "measurement_seconds": 3.3502397000011115,
+            "receive_goodput_mbps": 12.662496955064418,
+            "delivery_pct": 14.1408
+          }
+        ],
+        "best_measured_load_with_at_least_99pct_delivery": {
+          "requested_load_mbps": 10.0,
+          "actual_send_mbps": 9.999534688328986,
+          "sent_packets": 3125,
+          "received_unique_packets": 3125,
+          "throughput_seconds": 3.0001395999970555,
+          "measurement_seconds": 3.350455599997076,
+          "receive_goodput_mbps": 8.954006135770365,
+          "delivery_pct": 100.0
+        }
+      },
+      {
+        "underlay": "tcp",
+        "status": "ok",
+        "rtt_samples": 200,
+        "rtt_timeouts": 0,
+        "rtt_p50_ms": 0.12,
+        "rtt_p95_ms": 0.2026,
+        "rtt_p99_ms": 0.33,
+        "offered_loads": [
+          {
+            "requested_load_mbps": 1.0,
+            "actual_send_mbps": 1.0015691182847815,
+            "sent_packets": 313,
+            "received_unique_packets": 313,
+            "throughput_seconds": 3.0000925000022107,
+            "measurement_seconds": 3.3502844000031473,
+            "receive_goodput_mbps": 0.8968790828614959,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 5.0,
+            "actual_send_mbps": 5.001580327119211,
+            "sent_packets": 1563,
+            "received_unique_packets": 1563,
+            "throughput_seconds": 3.0000117999989016,
+            "measurement_seconds": 3.35043179999775,
+            "receive_goodput_mbps": 4.478467521711702,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 10.0,
+            "actual_send_mbps": 9.998955109201114,
+            "sent_packets": 3125,
+            "received_unique_packets": 3125,
+            "throughput_seconds": 3.0003134999969916,
+            "measurement_seconds": 3.350443199997244,
+            "receive_goodput_mbps": 8.954039274572594,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 25.0,
+            "actual_send_mbps": 24.996915183238645,
+            "sent_packets": 7812,
+            "received_unique_packets": 5407,
+            "throughput_seconds": 3.0001781999999366,
+            "measurement_seconds": 3.3507215999998152,
+            "receive_goodput_mbps": 15.491349684200221,
+            "delivery_pct": 69.21402969790067
+          },
+          {
+            "requested_load_mbps": 50.0,
+            "actual_send_mbps": 49.99704017523819,
+            "sent_packets": 15625,
+            "received_unique_packets": 3734,
+            "throughput_seconds": 3.000177599999006,
+            "measurement_seconds": 3.350599500001408,
+            "receive_goodput_mbps": 10.698503357379757,
+            "delivery_pct": 23.8976
+          },
+          {
+            "requested_load_mbps": 100.0,
+            "actual_send_mbps": 99.99084750433379,
+            "sent_packets": 31250,
+            "received_unique_packets": 3197,
+            "throughput_seconds": 3.00027460000274,
+            "measurement_seconds": 3.350722200000746,
+            "receive_goodput_mbps": 9.159577597925953,
+            "delivery_pct": 10.2304
+          }
+        ],
+        "best_measured_load_with_at_least_99pct_delivery": {
+          "requested_load_mbps": 10.0,
+          "actual_send_mbps": 9.998955109201114,
+          "sent_packets": 3125,
+          "received_unique_packets": 3125,
+          "throughput_seconds": 3.0003134999969916,
+          "measurement_seconds": 3.350443199997244,
+          "receive_goodput_mbps": 8.954039274572594,
+          "delivery_pct": 100.0
+        }
+      },
+      {
+        "underlay": "quic",
+        "status": "ok",
+        "rtt_samples": 200,
+        "rtt_timeouts": 0,
+        "rtt_p50_ms": 0.1458,
+        "rtt_p95_ms": 0.2118,
+        "rtt_p99_ms": 0.2956,
+        "offered_loads": [
+          {
+            "requested_load_mbps": 1.0,
+            "actual_send_mbps": 1.0014586608007627,
+            "sent_packets": 313,
+            "received_unique_packets": 313,
+            "throughput_seconds": 3.0004234000007273,
+            "measurement_seconds": 3.350733200000832,
+            "receive_goodput_mbps": 0.896758954129578,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 5.0,
+            "actual_send_mbps": 5.001474963126048,
+            "sent_packets": 1563,
+            "received_unique_packets": 1563,
+            "throughput_seconds": 3.0000749999999243,
+            "measurement_seconds": 3.350347600000532,
+            "receive_goodput_mbps": 4.4785800733027274,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 10.0,
+            "actual_send_mbps": 9.999919333988261,
+            "sent_packets": 3125,
+            "received_unique_packets": 3125,
+            "throughput_seconds": 3.000024199998734,
+            "measurement_seconds": 3.350219500000094,
+            "receive_goodput_mbps": 8.954637151386397,
+            "delivery_pct": 100.0
+          },
+          {
+            "requested_load_mbps": 25.0,
+            "actual_send_mbps": 25.001258988371973,
+            "sent_packets": 7814,
+            "received_unique_packets": 4849,
+            "throughput_seconds": 3.000424899997597,
+            "measurement_seconds": 3.350534899997001,
+            "receive_goodput_mbps": 13.893423405331985,
+            "delivery_pct": 62.05528538520604
+          },
+          {
+            "requested_load_mbps": 50.0,
+            "actual_send_mbps": 49.99632193725327,
+            "sent_packets": 15625,
+            "received_unique_packets": 3688,
+            "throughput_seconds": 3.0002206999997725,
+            "measurement_seconds": 3.3506713999995554,
+            "receive_goodput_mbps": 10.566479303224035,
+            "delivery_pct": 23.6032
+          },
+          {
+            "requested_load_mbps": 100.0,
+            "actual_send_mbps": 99.99584350610444,
+            "sent_packets": 31250,
+            "received_unique_packets": 3827,
+            "throughput_seconds": 3.000124700000015,
+            "measurement_seconds": 3.350342300000193,
+            "receive_goodput_mbps": 10.965804897009443,
+            "delivery_pct": 12.2464
+          }
+        ],
+        "best_measured_load_with_at_least_99pct_delivery": {
+          "requested_load_mbps": 10.0,
+          "actual_send_mbps": 9.999919333988261,
+          "sent_packets": 3125,
+          "received_unique_packets": 3125,
+          "throughput_seconds": 3.000024199998734,
+          "measurement_seconds": 3.350219500000094,
+          "receive_goodput_mbps": 8.954637151386397,
+          "delivery_pct": 100.0
+        }
+      }
+    ],
+    "notes": [
+      "Separate application-gateway workload: includes EasyTier port forwarding, its user-space IP stack and a Python UDP fixture. Not equivalent to the D2D/WireGuard memory-TUN workload.",
+      "The baseline bypasses EasyTier and measures the same Python fixture over loopback UDP. It is a harness capacity check, not another VPN product.",
+      "AES-GCM; four EasyTier runtime threads; loopback peers; UPnP, external STUN and automatic hole punching disabled for this local benchmark.",
+      "RTT: 64-byte UDP application payload, 20 warmups. Goodput counts unique delivered UDP application bytes, includes a 350 ms drain, and excludes inner IP/UDP headers.",
+      "Offered-load sweep avoids interpreting an unpaced queue-overflow test as protocol capacity. The best >=99% delivery result is the best sampled load, not a proven maximum or a NAT success rate."
+    ]
+  },
+  "fastp2p_application_gateway": {
+    "product": "FastP2P",
+    "version": "2.0.168",
+    "timestamp": 1796454430,
+    "topology": "two official clients + unmodified upstream local TLS coordinator fixture; UDP application port forwarding",
+    "payload_bytes": 1200,
+    "cases": [
+      {
+        "underlay": "tcp",
+        "status": "unavailable",
+        "detail": "No forwarded UDP packet received within 35 seconds"
+      }
+    ],
+    "notes": [
+      "Separate application-gateway workload; not the same interface as the D2D/WireGuard in-memory TUN harness.",
+      "The TLS coordinator is the upstream test fixture, not a deployed product gateway. All credentials and destinations are local to this test.",
+      "No valid RTT/throughput measurement was obtained. Unavailable is not zero throughput and is not a public NAT failure statistic.",
+      "The upstream Windows client manages globally named firewall rules. Further reference runs require an isolated host; the benchmark harness enforces this acknowledgement."
+    ],
+    "measurement_status": "unavailable"
+  },
+  "scoped_ratios": {
+    "d2d_udp_goodput_divided_by_wireguard_go": 0.672650627053002,
+    "d2d_udp_rtt_p50_reduction_vs_wireguard_go_pct": 24.717285945072685,
+    "workers_batched_goodput_divided_by_unbatched": 1.0995332207263582
+  },
+  "limitations": [
+    "Same shared Windows host with loopback sockets; no independent-machine, WAN, public NAT cohort or OS VPN throughput conclusion.",
+    "Three short trials show run-to-run variation, not a confidence interval or a production stability guarantee.",
+    "Loss under saturation is shown explicitly. 100% local delivery is not a hole-punching success rate.",
+    "Local Workers emulator with quota raised to 1 GiB/s per client; not deployed Cloudflare edge measurements.",
+    "EasyTier application-gateway results cannot be divided into the D2D memory-TUN results to claim a product speedup."
+  ]
+}

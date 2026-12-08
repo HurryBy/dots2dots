@@ -1,0 +1,24 @@
+{
+  "product": "wireguard-go",
+  "revision": "b3bc704ef0ee21a36298601a9e1e5ff90377ac52",
+  "os": "windows",
+  "arch": "amd64",
+  "runtime": "go1.27.0",
+  "unix_timestamp": 1796459128,
+  "inner_ipv4_bytes": 1200,
+  "rtt_samples": 200,
+  "rtt_timeouts": 0,
+  "rtt_p50_ms": 0.0622,
+  "rtt_p95_ms": 0.0722,
+  "rtt_p99_ms": 0.2042,
+  "sent_packets": 377445,
+  "received_packets": 377445,
+  "throughput_seconds": 3.000373,
+  "receive_goodput_mbps": 1081.405240189764,
+  "delivery_pct": 100,
+  "notes": [
+    "Unmodified upstream device and conn.NewDefaultBind; real loopback UDP; upstream in-memory ChannelTUN replaces OS TUN.",
+    "RTT uses complete 64-byte IPv4/UDP packets and 20 warmups. Throughput uses complete inner IPv4 bytes; drain time is included in goodput.",
+    "Default WireGuard cryptography and workers. This harness and the D2D harness use different runtime and queue implementations; results are scoped to this machine."
+  ]
+}

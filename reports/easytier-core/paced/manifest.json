@@ -1,0 +1,8 @@
+{
+  "binary_sha256": "8c37c7585a2742e766fe26ae3d30c547f1b405c5d494fe314e9001812a8fd69b",
+  "rounds": 3,
+  "profile": "paced",
+  "source_revision": "4efa852c54018ccfb8a86a577827dabc821dd75a",
+  "log_filter": "off",
+  "timing": "sequential; rotate case order each round"
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Dots2Dots",
+  "version": "0.1.9",
+  "identifier": "dev.dots2dots.app",
+  "build": { "beforeDevCommand": "npm run dev", "devUrl": "http://localhost:14320", "beforeBuildCommand": "npm run build", "frontendDist": "../dist" },
+  "app": {
+    "windows": [{ "title": "Dots2Dots · 点点相连", "width": 1120, "height": 780, "minWidth": 760, "minHeight": 640, "backgroundColor": "#F3F6FA" }],
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'" }
+  },
+  "bundle": { "active": true, "targets": ["nsis"], "shortDescription": "自动选择线路的加密虚拟网络", "category": "Utility", "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns", "icons/icon.ico"], "resources": { "../../../LICENSE": "LICENSE", "../../../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt" } }
+}

@@ -1,0 +1,35 @@
+{
+  "version": "0.1.5",
+  "relay": "ws://127.0.0.1:8787",
+  "passed": true,
+  "first_and_second_online": true,
+  "wrong_password_attempts": [
+    {
+      "attempt": 1,
+      "rejected": true,
+      "message": "密码错误（已失败1次，3次后锁定此设备）"
+    },
+    {
+      "attempt": 2,
+      "rejected": true,
+      "message": "密码错误（已失败2次，3次后锁定此设备）"
+    },
+    {
+      "attempt": 3,
+      "rejected": true,
+      "message": "密码错误已达3次，此设备已锁定，拒绝加入该网络"
+    },
+    {
+      "attempt": 4,
+      "rejected": true,
+      "message": "密码错误已达3次，此设备已锁定，拒绝加入该网络"
+    }
+  ],
+  "same_device_correct_password_after_lock_rejected": true,
+  "owner_remains_online": true,
+  "export_has_both_nodes": true,
+  "export_event_count": 2823,
+  "password_and_token_not_exported": true,
+  "binary_sha256": "cc35b16bed9d6aac3b8707a09e857c3d48d15b13fdb6cfc64dcea80c33ee3ef4",
+  "scope": "Two host CLI clients through the actual relay, no Android/VPN/public NAT claim"
+}

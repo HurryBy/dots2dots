@@ -1,0 +1,221 @@
+{
+  "date": "2026-12-05",
+  "timezone": "Asia/Shanghai",
+  "rust_tests_passed": 24,
+  "rust_test_names": [
+    "network_tests::relay_access_token_is_enforced",
+    "network_tests::different_passwords_cannot_discover_or_route_each_other",
+    "network_tests::tcp_burst_keeps_route_and_delivers_unique_packets",
+    "network_tests::loss_of_all_direct_paths_falls_back_and_recovers",
+    "benchmark::tests::all_six_transports_deliver_authenticated_payloads",
+    "address::tests::expiry_and_policy_conflicts",
+    "path::tests::loss_can_outweigh_a_low_rtt",
+    "replay::tests::window_crossing_keeps_recent_packets",
+    "config::tests::normalizes_relay",
+    "address::tests::leases_are_unique_and_static_is_reserved",
+    "crypto::tests::relay_tokens_and_payload_are_bound",
+    "carrier::tests::preserves_all_frames_and_single_packet_wire_compatibility",
+    "carrier::tests::rejects_truncation_nesting_and_packet_count_overflow",
+    "path::tests::prefers_fast_path_but_falls_back_on_failure",
+    "path::tests::repaired_link_needs_three_fresh_successes",
+    "replay::tests::reorder_duplicate_and_large_jump",
+    "config::tests::rejects_invalid_network_and_pool",
+    "stun::tests::decodes_rfc_mapping_and_rejects_wrong_transaction",
+    "crypto::tests::wrong_password_and_identity_fail",
+    "path::tests::cached_route_rejects_failures_expiry_and_forced_mismatch",
+    "crypto::tests::header_and_ciphertext_are_authenticated",
+    "crypto::tests::duplex_reorder_replay_tampering",
+    "crypto::tests::accelerated_sessions_interoperate_with_original_resolver",
+    "frame::tests::arbitrary_input_never_panics"
+  ],
+  "workers_tests_passed": 13,
+  "frontend_tests_passed": 3,
+  "workers_typecheck": "passed",
+  "workers_deploy_dry_run": "passed",
+  "workers_cloud_deployed": true,
+  "workers_cloud_evidence": {
+    "date": "2026-12-05",
+    "relay_url": "wss://dots2dots-relay.hurryos.workers.dev/connect",
+    "health": {
+      "status": 200,
+      "body": "{\"service\":\"Dots2Dots Workers relay\",\"protocol\":1,\"transport\":\"wss\",\"direct_udp\":\"client-to-client\"}"
+    },
+    "anonymous": {
+      "status": 401,
+      "body": "Unauthorized"
+    },
+    "invalid_token": {
+      "status": 401,
+      "body": "Unauthorized"
+    },
+    "compatibility_date": "2026-11-01",
+    "max_peers": 128,
+    "bytes_per_second": 4194304,
+    "durable_object_class": "NetworkRoom",
+    "durable_object_storage": "sqlite",
+    "relay_token_binding": "secret_text",
+    "workers_dev_enabled": true,
+    "preview_urls_enabled": false,
+    "deployed_bundle_sha256": "4140b4ec6accd5f26f1d59d42f9f2dcbb6b6765e18ac8be18d31d154c4d2920d"
+  },
+  "workers_cloud_paced_measurement": {
+    "implementation": "d2d",
+    "version": "0.1.0",
+    "reference_revision": null,
+    "transport": "relay_wss",
+    "crypto": "Noise IKpsk2 / ChaCha20-Poly1305",
+    "runtime_threads": 4,
+    "send_concurrency": 32,
+    "payload_bytes": 1200,
+    "offered_mbps": 1.0,
+    "rtt_samples": 20,
+    "rtt_timeouts": 0,
+    "rtt_p50_ms": 509.1267,
+    "rtt_p95_ms": 518.0475,
+    "rtt_p99_ms": 519.6313,
+    "loaded_rtt_samples": 10,
+    "loaded_rtt_timeouts": 0,
+    "loaded_rtt_p50_ms": 512.918,
+    "loaded_rtt_p95_ms": 659.4825,
+    "loaded_rtt_p99_ms": 659.4825,
+    "sent_packets": 544,
+    "attempted_packets": 544,
+    "delivery_of_attempted_pct": 100.0,
+    "sampled_encrypted_udp_frames": 0,
+    "sampled_clear_udp_frames": 0,
+    "received_unique_packets": 544,
+    "duplicates": 0,
+    "send_failures": 0,
+    "delivery_pct": 100.0,
+    "send_seconds": 5.2249796,
+    "measurement_seconds": 10.2262802,
+    "receive_goodput_mbps": 0.5106842270955964,
+    "process_cpu_seconds": 0.109375,
+    "cpu_seconds_per_gbit": 20.943435968137255,
+    "unix_timestamp": 1796465743,
+    "notes": [
+      "Single shared harness: complete IPv4 packets, real loopback sockets, configurable warmups, identical sender, payloads, concurrency, receiver sequence bitmap and timing. Both engines use the same Tokio thread count and release profile.",
+      "EasyTier core source is unmodified. Host adapter supplies only real socket/DNS mechanics and receives IP packets directly at the native TUN seam; routing, peer handshake, encryption, protocol framing and internal queues are upstream.",
+      "D2D uses its normal engine and memory TUN; EasyTier uses CorePacketPlane and the native packet egress seam. There is no Python/UDP-port-forward/smoltcp gateway in the measurement.",
+      "Two instances share one process. Process CPU includes both nodes and their control tasks. No public NAT, physical NIC, OS TUN or WAN conclusion."
+    ]
+  },
+  "clippy": "passed with style warnings",
+  "rekey_soak": {
+    "a_key_rotations": 1,
+    "b_key_rotations": 1,
+    "duration_seconds": 150.0007474,
+    "lost": 0,
+    "round_trips": 1469
+  },
+  "windows": {
+    "binaries": {
+      "Dots2Dots.exe": {
+        "sha256": "d6366f01222880532af4b1d6f8b80a773f1c22ccb35ddc6d51408ee9924c397d",
+        "bytes": 16084480
+      },
+      "d2d.exe": {
+        "sha256": "557d83a1998b1204e118f8e37e79dcdaf92310fc768eb6cf1109ebbf11eb3358",
+        "bytes": 9305088
+      }
+    },
+    "native_gui_layout_inspected": true,
+    "real_tun_test": {
+      "timestamp": 1796466463,
+      "os": "windows",
+      "interface": "Dots2Dots-2",
+      "local_ip": "10.243.99.2",
+      "remote_ip": "10.243.99.3",
+      "ping_success": true,
+      "received_echo_requests": 3,
+      "note": "Real OS ICMP -> real TUN -> D2D/1 over loopback UDP -> memory peer -> encrypted reply -> real TUN -> OS. Temporary interface closed after test."
+    },
+    "gui_requires_administrator": true
+  },
+  "linux": {
+    "build_and_elf_verified": true,
+    "runtime_tested": false,
+    "binaries": {
+      "gui": {
+        "machine": 62,
+        "interpreter": "/lib64/ld-linux-x86-64.so.2",
+        "needed_libraries": [
+          "libgdk-3.so.0",
+          "libgdk_pixbuf-2.0.so.0",
+          "libgobject-2.0.so.0",
+          "libglib-2.0.so.0",
+          "libcairo.so.2",
+          "libdbus-1.so.3",
+          "libwebkit2gtk-4.1.so.0",
+          "libgtk-3.so.0",
+          "libsoup-3.0.so.0",
+          "libgio-2.0.so.0",
+          "libjavascriptcoregtk-4.1.so.0",
+          "libm.so.6",
+          "libc.so.6",
+          "ld-linux-x86-64.so.2"
+        ],
+        "load_alignment_bytes": [
+          4096
+        ],
+        "sha256": "a901ff5252164b6a19e1310758504e36ee1b1cf1c9fc6f6bc7878192c3d0a6e2"
+      },
+      "cli": {
+        "machine": 62,
+        "interpreter": "/lib64/ld-linux-x86-64.so.2",
+        "needed_libraries": [
+          "libm.so.6",
+          "libc.so.6",
+          "ld-linux-x86-64.so.2"
+        ],
+        "load_alignment_bytes": [
+          4096
+        ],
+        "sha256": "61be215595adc602c06d7b67c622aeaa24854eb4470cd6f5efb2df50f8e09ea3"
+      },
+      "static_cli": {
+        "machine": 62,
+        "interpreter": null,
+        "needed_libraries": [],
+        "load_alignment_bytes": [
+          4096
+        ],
+        "sha256": "892ba8d571422fb4cd9de198ac42ce6baca4d1f6bec84cb3c733a9f4ba4f6fee"
+      }
+    }
+  },
+  "android": {
+    "apk_sha256": "05f4cdd74575675f8386886fd847ec163d4836e6f4ba5fca3cbe38fd67fe59e0",
+    "min_sdk": 24,
+    "target_sdk": 35,
+    "abi": "arm64-v8a",
+    "elf": {
+      "machine": 183,
+      "interpreter": null,
+      "needed_libraries": [
+        "libandroid.so",
+        "libdl.so",
+        "liblog.so",
+        "libm.so",
+        "libc.so"
+      ],
+      "load_alignment_bytes": [
+        16384
+      ],
+      "sha256": "fb4f3dd4cd5374bf20c63a73aa85b320c26bc1f604eb0685d9f32254a571d268"
+    },
+    "signature_v2": true,
+    "signature_v3": true,
+    "signing_identity": "local test build",
+    "zip_alignment_16k_verified": true,
+    "vpn_service_in_binary_manifest": true,
+    "licenses_embedded": true,
+    "runtime_tested": false
+  },
+  "public_nat_trial_count": 0,
+  "notes": [
+    "Windows GUI inspection covered embedded assets and the IP configuration dialog; it was not a two-host WAN test.",
+    "Linux and Android have successful release builds and binary structure checks only; no device runtime result is implied.",
+    "Performance numbers are recorded separately in runs/ and summary.json."
+  ]
+}

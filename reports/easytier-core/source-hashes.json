@@ -1,0 +1,33 @@
+{
+  "normalization": "UTF-8 LF line endings",
+  "files": {
+    "Cargo.toml": {
+      "before": "a7c38ed0bdc9b5970beb403c8ad387c3db0a76f0e6b83cff4204497f729207b0",
+      "final": "b15ed163f035f623be7c913a0e4b1c4defee3a7f9656a70baf9d56ff1a821112"
+    },
+    "Cargo.lock": {
+      "before": "ab851199dc0d1c522020af60d57b36b197d670ec4c6330439bca4a237afbc24c",
+      "final": "ab851199dc0d1c522020af60d57b36b197d670ec4c6330439bca4a237afbc24c"
+    },
+    "crates/d2d-protocol/src/crypto.rs": {
+      "before": "04e66edcb55d80ad8a166084fa0f2d08f160804fc0d81d615f2fad49c044cf76",
+      "final": "5a26f06f95b45a6ee12fa1619be81d409c7511b24677824a2a4127fb90890db3"
+    },
+    "crates/d2d-protocol/src/path.rs": {
+      "before": "98f954d0ccf19eb2361124d14bdbac85067507df50b8176b6392f0e97a514c73",
+      "final": "47251eafed2f18c3e27b7cd0986ee851b5854eb7fed72c4731436a86be47d04a"
+    },
+    "crates/d2d-core/src/node.rs": {
+      "before": "27c05e477f04f82f91fcc766a78c15a0a2068fcdeaeb0579d1935e9d31a42d3c",
+      "final": "a63ac7c95ac192e4cc4506ee276a743d64e28f6968002ef3b8d53e759f9eab3d"
+    },
+    "crates/d2d-core/src/device.rs": {
+      "before": "bbc45a51400ed1600607583498f52d403376bc894f4de715c54963f6b1234e08",
+      "final": "cf1ced56bc15773b9ecfadf14694558e37427954ee4eb50c4169fb293637fd05"
+    },
+    "crates/d2d-core/src/network_tests.rs": {
+      "before": "3d7b54706b8134aad7be7b0aa0da1e5d6fc5a29db50d4fb54dada2c705f3fec6",
+      "final": "536cf980ab40f06ff725484a38a1a818187fd5a6a20d84a95352bb74197ebaaa"
+    }
+  }
+}

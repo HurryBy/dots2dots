@@ -1,0 +1,17 @@
+﻿Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=Dots2Dots Local Test Build, O=Dots2Dots Development, C=CN
+Signer #1 certificate SHA-256 digest: f47e4a18843489006aedb84ede94543e0435f8a2d604d5b1bf29976999082457
+Signer #1 certificate SHA-1 digest: 5d87734b5c82e5f3a1b1c2af7d2ec22c53954612
+Signer #1 certificate MD5 digest: 7437f0f71e862c88053f71b4a3f0f14d
+Signer #1 key algorithm: RSA
+Signer #1 key size (bits): 3072
+Signer #1 public key SHA-256 digest: 7c03c44ec3475a215a288b7ad55b5611ce7a7cdfcc294403d3727a81f1c22f5c
+Signer #1 public key SHA-1 digest: 4f46575b9c02d3e583e531c3180a8e14b3ea5c5e
+Signer #1 public key MD5 digest: be06803bb64d2ad82dee3518cfb28d8c

@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-07",
+  "version": "0.1.8",
+  "relay_url": "wss://dots2dots-relay.hurryos.workers.dev",
+  "health": {
+    "service": "Dots2Dots Workers relay",
+    "version": "0.1.8",
+    "protocol": 1,
+    "auth_version": 2,
+    "debug_export": true,
+    "transport": "wss",
+    "direct_udp": "client-to-client"
+  },
+  "whoami_verified": true,
+  "deployment_id": "263b5c8e13e34cc188113ffb4ab0f197",
+  "deployed_bundle_sha256": "42c793869f4a52c1a8eaf96e6fd02e3f9a20a04c706c0795973dd282e62febb1",
+  "automatic_admission": true,
+  "auth_version": 2,
+  "compatibility_date": "2026-11-01",
+  "max_peers": 128,
+  "bytes_per_second": 4194304,
+  "secret_binding_retained": true,
+  "network_namespace_retained": true
+}

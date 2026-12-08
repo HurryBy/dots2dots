@@ -1,0 +1,21 @@
+{
+  "product": "FastP2P",
+  "version": "2.0.168",
+  "timestamp": 1796454430,
+  "topology": "two official clients + unmodified upstream local TLS coordinator fixture; UDP application port forwarding",
+  "payload_bytes": 1200,
+  "cases": [
+    {
+      "underlay": "tcp",
+      "status": "unavailable",
+      "detail": "No forwarded UDP packet received within 35 seconds"
+    }
+  ],
+  "notes": [
+    "Separate application-gateway workload; not the same interface as the D2D/WireGuard in-memory TUN harness.",
+    "The TLS coordinator is the upstream test fixture, not a deployed product gateway. All credentials and destinations are local to this test.",
+    "No valid RTT/throughput measurement was obtained. Unavailable is not zero throughput and is not a public NAT failure statistic.",
+    "The upstream Windows client manages globally named firewall rules. Further reference runs require an isolated host; the benchmark harness enforces this acknowledgement."
+  ],
+  "measurement_status": "unavailable"
+}

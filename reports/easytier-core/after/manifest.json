@@ -1,0 +1,8 @@
+{
+  "binary_sha256": "06237a252f11b795f0b4fc30f3bd18f9cb46096c2856f6737189e8fc301653e5",
+  "rounds": 3,
+  "profile": "saturation",
+  "source_revision": "4efa852c54018ccfb8a86a577827dabc821dd75a",
+  "log_filter": "off",
+  "timing": "sequential; rotate case order each round"
+}

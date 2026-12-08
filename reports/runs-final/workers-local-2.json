@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "unix_timestamp": 1796459149,
+  "version": "0.1.0",
+  "os": "windows",
+  "arch": "x86_64",
+  "build": "release",
+  "topology": "same-host nodes / user-supplied relay / in-memory TUN",
+  "tun_included": false,
+  "public_nat_success_rate": null,
+  "comparisons": [
+    {
+      "transport": "udp",
+      "status": "ok",
+      "detail": "",
+      "payload_bytes": 1200,
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 0.0461,
+      "rtt_p95_ms": 0.0713,
+      "rtt_p99_ms": 0.1578,
+      "throughput_seconds": 3.0002404,
+      "sent_packets": 264032,
+      "received_packets": 264032,
+      "receive_goodput_mbps": 753.2860438933274,
+      "delivery_pct": 100.0
+    },
+    {
+      "transport": "quic",
+      "status": "ok",
+      "detail": "",
+      "payload_bytes": 1200,
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 0.0589,
+      "rtt_p95_ms": 0.08399999999999999,
+      "rtt_p99_ms": 0.10830000000000001,
+      "throughput_seconds": 3.0001299,
+      "sent_packets": 357312,
+      "received_packets": 357312,
+      "receive_goodput_mbps": 1021.2868124659689,
+      "delivery_pct": 100.0
+    },
+    {
+      "transport": "tcp",
+      "status": "ok",
+      "detail": "",
+      "payload_bytes": 1200,
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 0.056799999999999996,
+      "rtt_p95_ms": 0.0667,
+      "rtt_p99_ms": 0.1379,
+      "throughput_seconds": 3.0000122,
+      "sent_packets": 909664,
+      "received_packets": 909664,
+      "receive_goodput_mbps": 2600.9362063485332,
+      "delivery_pct": 100.0
+    },
+    {
+      "transport": "relay_tcp",
+      "status": "ok",
+      "detail": "",
+      "payload_bytes": 1200,
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 1.6456000000000002,
+      "rtt_p95_ms": 1.8561999999999999,
+      "rtt_p99_ms": 2.8930000000000002,
+      "throughput_seconds": 3.0000106,
+      "sent_packets": 3203,
+      "received_packets": 3203,
+      "receive_goodput_mbps": 9.138081804626129,
+      "delivery_pct": 100.0
+    }
+  ],
+  "notes": [
+    "Complete IPv4 packets traverse the real routing, source-IP validation, Noise, fragmentation and receive paths; the OS TUN is replaced by memory channels.",
+    "RTT: 64-byte IPv4 packets, 20 warmups. Goodput: delivered inner IPv4 bytes including IP/UDP headers, excluding tunnel overhead; drain time is included.",
+    "Transport overrides are benchmark-only. These are D2D transport comparisons, not EasyTier/FastP2P/WireGuard product results.",
+    "No public NAT coverage percentage or WAN speedup can be inferred from loopback results."
+  ]
+}

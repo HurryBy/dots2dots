@@ -1,0 +1,326 @@
+use crate::{
+    address::Lease,
+    config::IpConfig,
+    crypto::{NetworkKey, mac, verify_mac},
+    frame::NodeId,
+};
+use anyhow::{Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+/// Compact authenticated NAT behavioral profile exchanged over the peer's E2E Noise session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NatProfile {
+    #[serde(default)]
+    pub mapping: String,
+    #[serde(default)]
+    pub filtering: String,
+    #[serde(default)]
+    pub port_mode: String,
+    #[serde(default)]
+    pub step: i16,
+    #[serde(default)]
+    pub drift_per_sec: u16,
+    #[serde(default)]
+    pub pba_blocks: Vec<(u16, u16)>,
+    #[serde(default)]
+    pub blades: Vec<IpAddr>,
+    #[serde(default)]
+    pub latest_ports: Vec<u16>,
+    #[serde(default)]
+    pub tcp_mapping: String,
+    #[serde(default)]
+    pub tcp_step: i16,
+    #[serde(default)]
+    pub tcp_public: Vec<SocketAddr>,
+    #[serde(default)]
+    pub upnp_udp: Option<SocketAddr>,
+    #[serde(default)]
+    pub upnp_tcp: Option<SocketAddr>,
+    #[serde(default)]
+    pub double_nat: bool,
+    #[serde(default)]
+    pub nat_hops: u8,
+    #[serde(default)]
+    pub lan_subnets: Vec<Ipv4Net>,
+    #[serde(default)]
+    pub direct_neighbors: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seq_queues: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_eim_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pba_tips: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgn_upnp_udp: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgn_upnp_tcp: Option<SocketAddr>,
+    #[serde(default)]
+    pub local_udp_port: u16,
+    #[serde(default)]
+    pub local_tcp_port: u16,
+    #[serde(default)]
+    pub tcp_drift_per_sec: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_pba_blocks: Vec<(u16, u16)>,
+    #[serde(default)]
+    pub tcp_addr_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerAdvert {
+    pub id: NodeId,
+    pub public_key: String,
+    pub name: String,
+    #[serde(default)]
+    pub device_type: String,
+    #[serde(default)]
+    pub platform: String,
+    pub ip: Ipv4Addr,
+    pub revision: u64,
+    pub udp: Vec<SocketAddr>,
+    pub tcp: Vec<SocketAddr>,
+    pub quic: Vec<SocketAddr>,
+    pub quic_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_peers: Vec<NodeId>,
+    pub proof: String,
+}
+impl PeerAdvert {
+    fn signed_bytes(&self) -> Result<Vec<u8>> {
+        let mut copy = self.clone();
+        copy.proof.clear();
+        Ok(serde_json::to_vec(&copy)?)
+    }
+    pub fn sign(&mut self, key: &NetworkKey) -> Result<()> {
+        self.proof = B64.encode(mac(key.psk.as_ref(), &self.signed_bytes()?));
+        Ok(())
+    }
+    pub fn public_bytes(&self) -> Result<[u8; 32]> {
+        B64.decode(&self.public_key)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid public key"))
+    }
+    pub fn verify(&self, key: &NetworkKey) -> Result<()> {
+        ensure!(
+            self.name.len() <= 96
+                && self.udp.len() <= crate::MAX_CANDIDATES
+                && self.tcp.len() <= crate::MAX_CANDIDATES
+                && self.quic.len() <= crate::MAX_CANDIDATES
+                && self.direct_peers.len() <= crate::MAX_PEERS,
+            "invalid peer advertisement size"
+        );
+        ensure!(
+            NodeId::from_public_key(&self.public_bytes()?) == self.id,
+            "invalid peer identity"
+        );
+        ensure!(
+            hex::decode(&self.quic_fingerprint)?.len() == 32,
+            "invalid QUIC certificate fingerprint"
+        );
+        for endpoint in self.udp.iter().chain(&self.tcp).chain(&self.quic) {
+            ensure!(
+                endpoint.port() > 0
+                    && !endpoint.ip().is_multicast()
+                    && !endpoint.ip().is_unspecified(),
+                "invalid candidate endpoint"
+            );
+        }
+        verify_mac(
+            key.psk.as_ref(),
+            &self.signed_bytes()?,
+            &B64.decode(&self.proof)?,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Control {
+    Hello {
+        version: u8,
+        network_id: String,
+        node_id: NodeId,
+        public_key: String,
+        name: String,
+        #[serde(default)]
+        auth_version: u8,
+        #[serde(default)]
+        credential: String,
+        ip: IpConfig,
+        #[serde(default)]
+        relay_token: Option<String>,
+    },
+    Welcome {
+        lease: Lease,
+        peers: Vec<PeerAdvert>,
+        udp_port: Option<u16>,
+        quic_port: Option<u16>,
+        quic_fingerprint: Option<String>,
+        session_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_addr: Option<String>,
+    },
+    Advertise {
+        peer: PeerAdvert,
+    },
+    Peers {
+        peers: Vec<PeerAdvert>,
+    },
+    Heartbeat,
+    HeartbeatAck {
+        expires_at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_addr: Option<String>,
+    },
+    QuicObserved {
+        address: SocketAddr,
+    },
+    DebugUpload {
+        events: Vec<DebugEvent>,
+    },
+    DebugCollect,
+    DebugExport {
+        request: u64,
+        cursor: u64,
+    },
+    DebugPage {
+        request: u64,
+        events: Vec<serde_json::Value>,
+        next: Option<u64>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PeerSnapshot {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub device_type: String,
+    #[serde(default)]
+    pub platform: String,
+    pub ip: String,
+    pub connected: bool,
+    pub transport: Option<String>,
+    pub endpoint: Option<String>,
+    pub rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub loss_pct: Option<f64>,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub paths: Vec<PathSnapshot>,
+    #[serde(default)]
+    pub discovery_complete: bool,
+    #[serde(default)]
+    pub discovery_probes_sent: u64,
+    #[serde(default)]
+    pub keepalives_sent: u64,
+    #[serde(default)]
+    pub connection_detail: String,
+    #[serde(default)]
+    pub selection_revision: u64,
+    #[serde(default)]
+    pub primary_changes: u64,
+    #[serde(default)]
+    pub negotiating: bool,
+    #[serde(default)]
+    pub negotiation_stage: String,
+    #[serde(default)]
+    pub negotiation_label: String,
+    #[serde(default)]
+    pub negotiation_progress: u8,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DebugEvent {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub kind: String,
+    pub detail: serde_json::Value,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PathSnapshot {
+    pub transport: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub local_port: u16,
+    #[serde(default)]
+    pub connection_id: u64,
+    pub rtt_ms: Option<f64>,
+    pub loss_pct: f64,
+    pub active: bool,
+    pub healthy: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeSnapshot {
+    pub state: String,
+    pub message: String,
+    pub node_id: String,
+    pub local_ip: Option<String>,
+    pub interface_name: Option<String>,
+    pub network: String,
+    pub peers: Vec<PeerSnapshot>,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_bps: f64,
+    pub rx_bps: f64,
+    pub uptime_seconds: u64,
+    pub reconnects: u32,
+    pub mtu: u16,
+    pub encrypted: bool,
+    pub tun_active: bool,
+    pub direct_peers: usize,
+    pub relay_peers: usize,
+    pub dropped_packets: u64,
+    pub key_rotations: u64,
+    pub nat: String,
+    #[serde(default)]
+    pub nat_label: String,
+    #[serde(default)]
+    pub nat_detail: String,
+    #[serde(default)]
+    pub nat_filtering: String,
+    pub lease_expires_at: Option<u64>,
+    #[serde(default)]
+    pub discovery_diagnostic: String,
+    #[serde(default)]
+    pub public_udp_candidates: usize,
+}
+impl Default for NodeSnapshot {
+    fn default() -> Self {
+        Self {
+            state: "disconnected".into(),
+            message: "尚未连接网络".into(),
+            node_id: String::new(),
+            local_ip: None,
+            interface_name: None,
+            network: String::new(),
+            peers: vec![],
+            tx_bytes: 0,
+            rx_bytes: 0,
+            tx_bps: 0.0,
+            rx_bps: 0.0,
+            uptime_seconds: 0,
+            reconnects: 0,
+            mtu: crate::MTU,
+            encrypted: false,
+            tun_active: false,
+            direct_peers: 0,
+            relay_peers: 0,
+            dropped_packets: 0,
+            key_rotations: 0,
+            nat: "unknown".into(),
+            nat_label: String::new(),
+            nat_detail: String::new(),
+            nat_filtering: String::new(),
+            lease_expires_at: None,
+            discovery_diagnostic: String::new(),
+            public_udp_candidates: 0,
+        }
+    }
+}

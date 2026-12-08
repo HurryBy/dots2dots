@@ -1,0 +1,27 @@
+name = "dots2dots-relay"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "NETWORKS"
+class_name = "NetworkRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NetworkRoom"]
+
+[vars]
+MAX_PEERS = "128"
+BYTES_PER_SECOND = "4194304"
+AUTO_ADMISSION = "true"
+
+[[ratelimits]]
+name = "ADMISSION_LIMIT"
+namespace_id = "7701"
+simple = { limit = 30, period = 60 }
+
+[observability]
+enabled = false
+# Server-side admission signing secret: npx wrangler secret put RELAY_TOKEN
+# Clients only enter the public URL; they negotiate a short-lived ticket.

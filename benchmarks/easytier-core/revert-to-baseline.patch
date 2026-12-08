@@ -1,0 +1,575 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -29,7 +29,7 @@
+ subtle = "2"
+ zeroize = { version = "1", features = ["derive"] }
+ argon2 = "0.5"
+-snow = { version = "0.10", features = ["ring-resolver"] }
++snow = "0.10"
+ ipnet = { version = "2", features = ["serde"] }
+ url = { version = "2", features = ["serde"] }
+ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+--- a/crates/d2d-protocol/src/crypto.rs
++++ b/crates/d2d-protocol/src/crypto.rs
+@@ -17,18 +17,6 @@
+ use zeroize::Zeroizing;
+ 
+ const NOISE: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+-fn noise_builder<'a>() -> Result<Builder<'a>> {
+-    // Select the accelerated AEAD explicitly. Do not globally change Snow's
+-    // default resolver: reference engines in a shared harness keep their own.
+-    use snow::resolvers::{DefaultResolver, FallbackResolver, RingResolver};
+-    Ok(Builder::with_resolver(
+-        NOISE.parse()?,
+-        Box::new(FallbackResolver::new(
+-            Box::new(RingResolver),
+-            Box::new(DefaultResolver),
+-        )),
+-    ))
+-}
+ pub const REKEY_AFTER: Duration = Duration::from_secs(120);
+ pub const REJECT_AFTER: Duration = Duration::from_secs(180);
+ pub const REKEY_MESSAGES: u64 = 1 << 30;
+@@ -142,7 +130,7 @@
+         let peer = NodeId::from_public_key(remote);
+         let session = rand::random::<u64>();
+         let p = prologue(key, local.id, peer, session);
+-        let mut state = noise_builder()?
++        let mut state = Builder::new(NOISE.parse()?)
+             .local_private_key(local.private.as_ref())?
+             .remote_public_key(remote)?
+             .psk(2, &key.psk)?
+@@ -208,7 +196,7 @@
+         "wrong handshake initiation"
+     );
+     let p = prologue(key, h.source, local.id, h.session);
+-    let mut state = noise_builder()?
++    let mut state = Builder::new(NOISE.parse()?)
+         .local_private_key(local.private.as_ref())?
+         .psk(2, &key.psk)?
+         .prologue(&p)?
+@@ -289,17 +277,16 @@
+         };
+         let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + 16);
+         h.encode(&mut out);
+-        out.resize(HEADER_LEN + payload.len() + 16, 0);
+-        let (header, encrypted) = out.split_at_mut(HEADER_LEN);
++        let mut encrypted = [0u8; crate::MAX_FRAME];
+         let n = self.state.write_message_with_additional_data(
+             self.counter,
+-            header,
++            &out,
+             payload,
+-            encrypted,
++            &mut encrypted,
+         )?;
+         // Consume the nonce even if delivery fails. Never encrypt a second message under it.
+         self.counter += 1;
+-        out.truncate(HEADER_LEN + n);
++        out.extend_from_slice(&encrypted[..n]);
+         Ok(out)
+     }
+     pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+@@ -313,9 +300,7 @@
+             "wrong session context"
+         );
+         ensure!(self.replay.accepts(h.counter), "replayed packet");
+-        // Ring can decrypt into this buffer directly, with no intermediate
+-        // MAX_FRAME stack copy or second allocation for the authentication tag.
+-        let mut plaintext = vec![0u8; packet.len() - HEADER_LEN];
++        let mut plaintext = [0u8; crate::MAX_FRAME];
+         let n = self.state.read_message_with_additional_data(
+             h.counter,
+             &packet[..HEADER_LEN],
+@@ -323,8 +308,7 @@
+             &mut plaintext,
+         )?;
+         self.replay.commit(h.counter);
+-        plaintext.truncate(n);
+-        Ok(plaintext)
++        Ok(plaintext[..n].to_vec())
+     }
+ }
+ 
+@@ -364,64 +348,6 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    #[test]
+-    fn accelerated_sessions_interoperate_with_original_resolver() {
+-        let a = Identity::generate();
+-        let b = Identity::generate();
+-        let key = NetworkKey::from_bytes([9; 32]);
+-        let epoch = 928143;
+-        let p = prologue(&key, a.id, b.id, epoch);
+-        let mut legacy = Builder::with_resolver(
+-            NOISE.parse().unwrap(),
+-            Box::new(snow::resolvers::DefaultResolver),
+-        )
+-        .local_private_key(a.private.as_ref())
+-        .unwrap()
+-        .remote_public_key(&b.public)
+-        .unwrap()
+-        .psk(2, &key.psk)
+-        .unwrap()
+-        .prologue(&p)
+-        .unwrap()
+-        .build_initiator()
+-        .unwrap();
+-        let now = std::time::SystemTime::now()
+-            .duration_since(std::time::UNIX_EPOCH)
+-            .unwrap()
+-            .as_secs();
+-        let mut body = [0u8; 512];
+-        let size = legacy.write_message(&now.to_be_bytes(), &mut body).unwrap();
+-        let mut packet = Vec::new();
+-        Header {
+-            kind: frame::HANDSHAKE_INIT,
+-            source: a.id,
+-            destination: b.id,
+-            session: epoch,
+-            counter: 0,
+-        }
+-        .encode(&mut packet);
+-        packet.extend_from_slice(&body[..size]);
+-        let (mut modern, reply) = respond(&b, &a.public, &key, &packet).unwrap();
+-        legacy
+-            .read_message(&reply[HEADER_LEN..], &mut body)
+-            .unwrap();
+-        let mut original = Session::new(legacy, a.id, b.id, epoch).unwrap();
+-        for length in [0, 1, 64, 1201, 1281] {
+-            let payload = vec![0xab; length];
+-            assert_eq!(
+-                modern
+-                    .decrypt(&original.encrypt(&payload).unwrap())
+-                    .unwrap(),
+-                payload
+-            );
+-            assert_eq!(
+-                original
+-                    .decrypt(&modern.encrypt(&payload).unwrap())
+-                    .unwrap(),
+-                payload
+-            );
+-        }
+-    }
+     fn pair() -> (Session, Session) {
+         let a = Identity::generate();
+         let b = Identity::generate();
+--- a/crates/d2d-protocol/src/path.rs
++++ b/crates/d2d-protocol/src/path.rs
+@@ -110,20 +110,6 @@
+     challenger_sample: u64,
+ }
+ impl Scheduler {
+-    /// Fast data-plane selection. The full score scan and hysteresis run from
+-    /// the 200 ms control tick; packet sends only re-check the cached
+-    /// route's health and forced transport. This avoids a full score scan
+-    /// without weakening failure detection (three failures still make it
+-    /// unhealthy and force the next packet onto a fallback).
+-    pub fn choose_cached(&self, now_ms: u64, forced: Option<&str>) -> Option<PathKey> {
+-        let key = self.selected.as_ref()?;
+-        let metric = self.metrics.get(key)?;
+-        if metric.healthy(now_ms) && forced.is_none_or(|f| f == key.kind.as_str()) {
+-            Some(key.clone())
+-        } else {
+-            None
+-        }
+-    }
+     pub fn choose(&mut self, now_ms: u64, forced: Option<&str>) -> Option<PathKey> {
+         let best = self
+             .metrics
+@@ -180,24 +166,6 @@
+ mod tests {
+     use super::*;
+     #[test]
+-    fn cached_route_rejects_failures_expiry_and_forced_mismatch() {
+-        let udp = PathKey::new(PathKind::Udp, "peer");
+-        let mut scheduler = Scheduler::default();
+-        scheduler
+-            .metrics
+-            .entry(udp.clone())
+-            .or_default()
+-            .success(2.0, 100);
+-        scheduler.choose(101, None);
+-        assert_eq!(scheduler.choose_cached(102, None), Some(udp.clone()));
+-        assert!(scheduler.choose_cached(102, Some("tcp")).is_none());
+-        assert!(scheduler.choose_cached(4600, None).is_none());
+-        for _ in 0..3 {
+-            scheduler.metrics.get_mut(&udp).unwrap().failure();
+-        }
+-        assert!(scheduler.choose_cached(103, None).is_none());
+-    }
+-    #[test]
+     fn repaired_link_needs_three_fresh_successes() {
+         let mut m = Metrics::default();
+         m.success(4.0, 0);
+--- a/crates/d2d-core/src/node.rs
++++ b/crates/d2d-core/src/node.rs
+@@ -37,14 +37,6 @@
+ use zeroize::Zeroize;
+ 
+ const FRAGMENT: u8 = 5;
+-#[derive(Debug)]
+-struct LocalCongestion;
+-impl std::fmt::Display for LocalCongestion {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.write_str("本地发送队列拥塞")
+-    }
+-}
+-impl std::error::Error for LocalCongestion {}
+ pub struct AppPacket {
+     pub source: NodeId,
+     pub payload: Vec<u8>,
+@@ -810,95 +802,26 @@
+         loop {
+             tokio::select! {
+                 _=self.cancel.cancelled()=>return Ok(()),
+-                command=self.commands.recv()=>{
+-                    let Some(command)=command else {return Ok(());};
+-                    self.handle_command(command).await;
+-                    for _ in 1..16 {let Ok(command)=self.commands.try_recv() else {break;};self.handle_command(command).await;}
++                command=self.commands.recv()=>match command {
++                    Some(Command::Send {peer,payload,answer})=>{let mut data=Vec::with_capacity(payload.len()+1);data.push(frame::APP_DATA);data.extend_from_slice(&payload);let result=self.send_payload(peer,&data,None).await;let _=answer.send(result);},
++                    Some(Command::IpPacket {packet,answer})=>{let result=self.outgoing_ip(&packet).await;let _=answer.send(result);},
++                    Some(Command::ForcePath(path))=>{self.config.transport=path;for peer in self.peers.values_mut(){peer.scheduler.selected=None;}},
++                    #[cfg(test)]
++                    Some(Command::BlockDirect(blocked))=>{self.block_direct=blocked;},
++                    Some(Command::AndroidFd(fd))=>{self.config.android_tun_fd=Some(fd);},None=>return Ok(()),
+                 },
+-                event=self.events.recv()=>{
+-                    let Some(event)=event else {bail!("网络任务结束");};
+-                    self.handle_event(event).await?;
+-                    for _ in 1..16 {let Ok(event)=self.events.try_recv() else {break;};self.handle_event(event).await?;}
+-                },
++                event=self.events.recv()=>{let Some(event)=event else {bail!("网络任务结束");};match event {
++                    NetworkEvent::Control(c)=>{self.last_control=Instant::now();self.handle_control(c)?;},
++                    NetworkEvent::ControlClosed(error)|NetworkEvent::TunClosed(error)=>bail!("{error}"),
++                    NetworkEvent::Packet{bytes,route}=>{if let Err(error)=self.receive_packet(bytes,route).await{self.dropped+=1;tracing::trace!(%error,"dropped unauthenticated/unusable packet");}},
++                    NetworkEvent::RouteReady{peer,route}=>{if let Some(p)=self.peers.get_mut(&peer){p.remember_route(route);}},
++                    NetworkEvent::RelayQuicReady(c)=>{self.relay_quic=Some(c.clone());for p in self.peers.values_mut(){let r=Route::RelayQuic(c.clone());p.routes.insert(r.key(),r);}},
++                    NetworkEvent::Stun{transaction,endpoint}=>{self.observed.insert(hex::encode(transaction),endpoint);if self.observed.len()>16 {self.observed.clear();self.observed.insert("latest".into(),endpoint);} self.add_udp_candidate(endpoint)?;},
++                    NetworkEvent::TunPacket(packet)=>{if self.outgoing_ip(&packet).await.is_err(){self.dropped+=1;}},
++                }},
+                 _=timer.tick()=>{self.on_tick().await?;},
+             }
+         }
+-    }
+-    async fn handle_command(&mut self, command: Command) {
+-        match command {
+-            Command::Send {
+-                peer,
+-                payload,
+-                answer,
+-            } => {
+-                let mut data = Vec::with_capacity(payload.len() + 1);
+-                data.push(frame::APP_DATA);
+-                data.extend_from_slice(&payload);
+-                let result = self.send_payload(peer, &data, None).await;
+-                let _ = answer.send(result);
+-            }
+-            Command::IpPacket { packet, answer } => {
+-                let result = self.outgoing_ip(&packet).await;
+-                let _ = answer.send(result);
+-            }
+-            Command::ForcePath(path) => {
+-                self.config.transport = path;
+-                for peer in self.peers.values_mut() {
+-                    peer.scheduler.selected = None;
+-                }
+-            }
+-            #[cfg(test)]
+-            Command::BlockDirect(blocked) => {
+-                self.block_direct = blocked;
+-            }
+-            Command::AndroidFd(fd) => {
+-                self.config.android_tun_fd = Some(fd);
+-            }
+-        }
+-    }
+-    async fn handle_event(&mut self, event: NetworkEvent) -> Result<()> {
+-        match event {
+-            NetworkEvent::Control(c) => {
+-                self.last_control = Instant::now();
+-                self.handle_control(c)?;
+-            }
+-            NetworkEvent::ControlClosed(error) | NetworkEvent::TunClosed(error) => bail!("{error}"),
+-            NetworkEvent::Packet { bytes, route } => {
+-                if let Err(error) = self.receive_packet(bytes, route).await {
+-                    self.dropped += 1;
+-                    tracing::trace!(%error,"dropped unauthenticated/unusable packet");
+-                }
+-            }
+-            NetworkEvent::RouteReady { peer, route } => {
+-                if let Some(p) = self.peers.get_mut(&peer) {
+-                    p.remember_route(route);
+-                }
+-            }
+-            NetworkEvent::RelayQuicReady(c) => {
+-                self.relay_quic = Some(c.clone());
+-                for p in self.peers.values_mut() {
+-                    let r = Route::RelayQuic(c.clone());
+-                    p.routes.insert(r.key(), r);
+-                }
+-            }
+-            NetworkEvent::Stun {
+-                transaction,
+-                endpoint,
+-            } => {
+-                self.observed.insert(hex::encode(transaction), endpoint);
+-                if self.observed.len() > 16 {
+-                    self.observed.clear();
+-                    self.observed.insert("latest".into(), endpoint);
+-                }
+-                self.add_udp_candidate(endpoint)?;
+-            }
+-            NetworkEvent::TunPacket(packet) => {
+-                if self.outgoing_ip(&packet).await.is_err() {
+-                    self.dropped += 1;
+-                }
+-            }
+-        }
+-        Ok(())
+     }
+     fn handle_control(&mut self, c: Control) -> Result<()> {
+         match c {
+@@ -1032,22 +955,14 @@
+                 .context("QUIC congestion queue timed out")??;
+             }
+             Route::Tcp { sender, .. } => {
+-                // Bounded backpressure lets the separate socket writer drain a
+-                // burst. Queue pressure is not evidence that a path is dead.
+-                tokio::time::timeout(Duration::from_millis(20), sender.send(packet.into()))
+-                    .await
+-                    .map_err(|_| LocalCongestion)?
+-                    .context("TCP 发送任务已结束")?;
++                sender
++                    .try_send(packet.into())
++                    .map_err(|_| anyhow::anyhow!("TCP 发送队列已满"))?;
+             }
+             Route::RelayTcp => {
+                 self.ws
+                     .try_send(Message::Binary(packet.into()))
+-                    .map_err(|error| match error {
+-                        mpsc::error::TrySendError::Full(_) => anyhow::Error::new(LocalCongestion),
+-                        mpsc::error::TrySendError::Closed(_) => {
+-                            anyhow::anyhow!("中继发送任务已结束")
+-                        }
+-                    })?;
++                    .map_err(|_| anyhow::anyhow!("中继发送队列已满"))?;
+             }
+             Route::RelayUdp => {
+                 let address = self.relay_udp.context("UDP relay unavailable")?;
+@@ -1069,10 +984,7 @@
+     fn choose_route(&mut self, id: NodeId) -> Result<Route> {
+         let now = self.now_ms();
+         let peer = self.peers.get_mut(&id).context("peer not found")?;
+-        let key = peer
+-            .scheduler
+-            .choose_cached(now, self.config.transport.as_deref())
+-            .or_else(|| peer.scheduler.choose(now, self.config.transport.as_deref()));
++        let key = peer.scheduler.choose(now, self.config.transport.as_deref());
+         if let Some(route) = key.and_then(|k| peer.routes.get(&k).cloned()) {
+             return Ok(route);
+         }
+@@ -1110,9 +1022,9 @@
+                 .min(ceiling);
+             ensure!(max > 64, "path MTU too small");
+             let session = peer.session.as_mut().context("peer handshake pending")?;
+-            let mut packets: [Option<Vec<u8>>; 8] = std::array::from_fn(|_| None);
++            let mut packets = Vec::new();
+             if payload.len() <= max {
+-                packets[0] = Some(session.encrypt(payload)?);
++                packets.push(session.encrypt(payload)?);
+             } else {
+                 ensure!(payload.len() <= 1281, "fragmented packet too large");
+                 let chunk = max - 13;
+@@ -1126,11 +1038,11 @@
+                     fragment.push(index as u8);
+                     fragment.push(count as u8);
+                     fragment.extend_from_slice(part);
+-                    packets[index] = Some(session.encrypt(&fragment)?);
++                    packets.push(session.encrypt(&fragment)?);
+                 }
+             }
+             let mut retry = false;
+-            for packet in packets.into_iter().flatten() {
++            for packet in packets {
+                 if let Err(error) = self.transmit(&route, packet).await {
+                     let mtu_error = error
+                         .downcast_ref::<std::io::Error>()
+@@ -1151,16 +1063,14 @@
+                             break;
+                         }
+                     }
+-                    if error.downcast_ref::<LocalCongestion>().is_none() {
+-                        self.peers
+-                            .get_mut(&id)
+-                            .unwrap()
+-                            .scheduler
+-                            .metrics
+-                            .entry(key.clone())
+-                            .or_default()
+-                            .failure();
+-                    }
++                    self.peers
++                        .get_mut(&id)
++                        .unwrap()
++                        .scheduler
++                        .metrics
++                        .entry(key.clone())
++                        .or_default()
++                        .failure();
+                     return Err(error);
+                 }
+             }
+@@ -1308,23 +1218,19 @@
+                                 || destination.is_broadcast(),
+                             "wrong overlay destination"
+                         );
+-                        // Reuse the authenticated allocation rather than allocating
+-                        // another Vec at the TUN seam for every packet.
+-                        payload.remove(0);
+-                        let length = payload.len();
+                         if let Some(tun) = &self.tun {
+                             tun.writer
+-                                .try_send(payload)
++                                .try_send(payload[1..].to_vec())
+                                 .map_err(|_| anyhow::anyhow!("TUN receive queue full"))?;
+                         } else {
+                             self.app_tx
+                                 .try_send(AppPacket {
+                                     source: h.source,
+-                                    payload,
++                                    payload: payload[1..].to_vec(),
+                                 })
+                                 .map_err(|_| anyhow::anyhow!("in-memory TUN queue full"))?;
+                         }
+-                        self.account_received(h.source, length);
++                        self.account_received(h.source, payload.len() - 1);
+                     }
+                     frame::APP_DATA => {
+                         self.app_tx
+@@ -1416,24 +1322,14 @@
+         let broadcast = destination.is_multicast()
+             || destination.is_broadcast()
+             || destination == self.config.ip.cidr.broadcast();
+-        let mut payload = Vec::with_capacity(packet.len() + 1);
+-        payload.push(frame::IP_PACKET);
+-        payload.extend_from_slice(packet);
+-        if !broadcast {
+-            let id = self
+-                .peers
+-                .iter()
+-                .find(|(_, p)| p.session.is_some() && p.advert.ip == destination)
+-                .map(|(id, _)| *id)
+-                .context("overlay destination unavailable")?;
+-            return self.send_payload(id, &payload, None).await;
+-        }
+         let peers: Vec<_> = self
+             .peers
+             .iter()
+             .filter(|(_, p)| p.session.is_some() && (broadcast || p.advert.ip == destination))
+             .map(|(id, _)| *id)
+             .collect();
++        let mut payload = vec![frame::IP_PACKET];
++        payload.extend_from_slice(packet);
+         ensure!(!peers.is_empty(), "overlay destination unavailable");
+         for id in peers {
+             self.send_payload(id, &payload, None).await?;
+@@ -1600,10 +1496,6 @@
+                     }
+                 }
+             }
+-        }
+-        let now = self.now_ms();
+-        for peer in self.peers.values_mut() {
+-            peer.scheduler.choose(now, self.config.transport.as_deref());
+         }
+         if self.tick % 5 == 0 {
+             self.snapshot();
+--- a/crates/d2d-core/src/device.rs
++++ b/crates/d2d-core/src/device.rs
+@@ -1,13 +1,7 @@
+ use crate::transport::NetworkEvent;
+-#[cfg(feature = "tun")]
+-use anyhow::Context;
+-use anyhow::Result;
+-#[cfg(feature = "tun")]
+-use d2d_protocol::MTU;
+-use d2d_protocol::config::NodeConfig;
+-use std::net::Ipv4Addr;
+-#[cfg(feature = "tun")]
+-use std::sync::Arc;
++use anyhow::{Context, Result};
++use d2d_protocol::{MTU, config::NodeConfig};
++use std::{net::Ipv4Addr, sync::Arc};
+ use tokio::sync::mpsc;
+ use tokio_util::sync::CancellationToken;
+ 
+--- a/crates/d2d-core/src/network_tests.rs
++++ b/crates/d2d-core/src/network_tests.rs
+@@ -23,63 +23,6 @@
+         quic_listen: "127.0.0.1:0".parse().unwrap(),
+         ..Default::default()
+     }
+-}
+-
+-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+-async fn tcp_burst_keeps_route_and_delivers_unique_packets() {
+-    use futures_util::{StreamExt, stream::FuturesUnordered};
+-    let relay = spawn_relay(relay_config()).await.unwrap();
+-    let mut c = config(format!("ws://{}/connect", relay.http));
+-    c.transport = Some("tcp".into());
+-    let mut a = start_node(c.clone()).unwrap();
+-    let mut b = start_node(c).unwrap();
+-    let sa = a.wait_online(Duration::from_secs(40)).await.unwrap();
+-    let sb = b.wait_online(Duration::from_secs(40)).await.unwrap();
+-    let bid = NodeId::parse(&sb.node_id).unwrap();
+-    wait_peer(&a, bid, Some("tcp"), Duration::from_secs(15))
+-        .await
+-        .unwrap();
+-    let aip = sa.local_ip.unwrap().parse().unwrap();
+-    let bip = sb.local_ip.unwrap().parse().unwrap();
+-    let inbox = b.inbox.clone();
+-    let reader = tokio::spawn(async move {
+-        let mut rx = inbox.lock().await;
+-        let mut seen = std::collections::HashSet::new();
+-        while seen.len() < 8192 {
+-            let packet = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+-                .await
+-                .unwrap()
+-                .unwrap();
+-            assert_eq!(packet.payload.len(), 1200);
+-            let seq = u64::from_be_bytes(packet.payload[29..37].try_into().unwrap());
+-            assert!(
+-                seq < 8192 && seen.insert(seq),
+-                "duplicate or invalid packet"
+-            );
+-        }
+-    });
+-    for batch in 0..64 {
+-        let mut flight = FuturesUnordered::new();
+-        for offset in 0..128 {
+-            flight.push(a.send_ipv4(crate::benchmark::ipv4_packet(
+-                aip,
+-                bip,
+-                1200,
+-                2,
+-                batch * 128 + offset,
+-            )));
+-        }
+-        while let Some(result) = flight.next().await {
+-            result.unwrap();
+-        }
+-    }
+-    reader.await.unwrap();
+-    wait_peer(&a, bid, Some("tcp"), Duration::from_secs(3))
+-        .await
+-        .unwrap();
+-    a.stop().await;
+-    b.stop().await;
+-    relay.stop().await;
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

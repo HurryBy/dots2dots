@@ -1,0 +1,11 @@
+{
+  "state": "online",
+  "nat": "unknown",
+  "nat_label": "未知 / STUN 未响应",
+  "nat_detail": "未取得足够的公网 UDP 观测；不能据此判定 UDP 完全不可用。",
+  "public_udp_candidates": 0,
+  "discovery_diagnostic": "未取得公网 UDP 映射：请检查网络是否允许 UDP、代理/TUN 的 UDP 转发及 STUN 可达性；当前仍可使用中继",
+  "version": "0.1.2",
+  "cli_sha256": "c33d945a9362f1980e18322f30d688dc03e91c7258f4e6a9843fbfa7e15f5194",
+  "scope": "One current Windows no-TUN client through the deployed Workers relay; no remote peer and no public NAT success trial."
+}

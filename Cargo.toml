@@ -1,0 +1,51 @@
+[workspace]
+members = ["crates/d2d-protocol", "crates/d2d-core", "crates/d2d-cli", "apps/desktop/src-tauri"]
+default-members = ["crates/d2d-protocol", "crates/d2d-core", "crates/d2d-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.9"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Dots2Dots contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "codec"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+rand = "0.8"
+hex = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+argon2 = "0.5"
+snow = { version = "0.10", features = ["ring-resolver"] }
+ipnet = { version = "2", features = ["serde"] }
+url = { version = "2", features = ["serde"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
+socket2 = { version = "0.6", features = ["all"] }
+# Android may expose no roots through rustls-native-certs. Include public trust
+# anchors as well; tungstenite still verifies certificate chains and hostnames.
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+tun-rs = { version = "2.8.20", features = ["async_tokio", "wintun-embed"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.dev]
+debug = 1

@@ -1,0 +1,19 @@
+{
+  "relay": "wss://relay.example.com/connect",
+  "network": "my-private-network",
+  "password": "",
+  "node_name": "固定地址设备",
+  "ip": {
+    "mode": "static",
+    "cidr": "10.77.0.0/24",
+    "address": "10.77.0.10",
+    "pool_start": "10.77.0.100",
+    "pool_end": "10.77.0.240",
+    "lease_seconds": 3600,
+    "dns": []
+  },
+  "identity_path": "private/identity.key",
+  "no_tun": false,
+  "transport": null,
+  "allow_loopback_candidates": false
+}

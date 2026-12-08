@@ -1,0 +1,19 @@
+{
+  "go": "go version go1.27.0 windows/amd64",
+  "os": "Microsoft Windows 11 专业版",
+  "cpu": "Intel(R) Core(TM) i5-14600KF",
+  "timezone": "Asia/Shanghai",
+  "node": "v24.19.0",
+  "notes": [
+    "Shared development host; project builds and benchmarks are serialized. Other applications were not stopped.",
+    "Loopback tests do not include a physical network adapter, WAN or public NAT."
+  ],
+  "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "physical_cores": 14,
+  "logical_processors": 20,
+  "os_version": "10.0.26100",
+  "architecture": "64 位",
+  "python": "Python 3.12.10",
+  "client_date": "2026-12-05",
+  "memory_gib": 31.79
+}

@@ -1,0 +1,35 @@
+{
+  "version": "0.1.5",
+  "relay": "wss://dots2dots-relay.hurryos.workers.dev",
+  "passed": true,
+  "first_and_second_online": true,
+  "wrong_password_attempts": [
+    {
+      "attempt": 1,
+      "rejected": true,
+      "message": "密码错误（已失败1次，3次后锁定此设备）"
+    },
+    {
+      "attempt": 2,
+      "rejected": true,
+      "message": "密码错误（已失败2次，3次后锁定此设备）"
+    },
+    {
+      "attempt": 3,
+      "rejected": true,
+      "message": "密码错误已达3次，此设备已锁定，拒绝加入该网络"
+    },
+    {
+      "attempt": 4,
+      "rejected": true,
+      "message": "密码错误已达3次，此设备已锁定，拒绝加入该网络"
+    }
+  ],
+  "same_device_correct_password_after_lock_rejected": true,
+  "owner_remains_online": true,
+  "export_has_both_nodes": true,
+  "export_event_count": 2280,
+  "password_and_token_not_exported": true,
+  "binary_sha256": "8d391b9b8d458cf2368a4b3014620341076d2bf81312889ab8feede08ec6378c",
+  "scope": "Two host CLI clients through the actual relay, no Android/VPN/public NAT claim"
+}

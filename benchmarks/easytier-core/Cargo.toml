@@ -1,0 +1,32 @@
+[package]
+name = "d2d-easytier-compare"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+cpu-time = "1"
+d2d-core = { path = "../../crates/d2d-core", default-features = false }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "4efa852c54018ccfb8a86a577827dabc821dd75a", default-features = false, features = ["aes-gcm", "ring-crypto", "chacha20", "config-write", "test-utils"] }
+easytier-proto = { git = "https://github.com/EasyTier/EasyTier", rev = "4efa852c54018ccfb8a86a577827dabc821dd75a", default-features = false, features = ["core"] }
+futures-util = "0.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

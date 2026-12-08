@@ -1,0 +1,63 @@
+{
+  "product": "wireguard-go",
+  "revision": "b3bc704ef0ee21a36298601a9e1e5ff90377ac52",
+  "aggregation": "median of three independently executed trials; quantiles are per-trial quantiles, not a pooled quantile",
+  "source_files": [
+    "runs-final/wireguard-go-1.json",
+    "runs-final/wireguard-go-2.json",
+    "runs-final/wireguard-go-3.json"
+  ],
+  "trials": 3,
+  "rtt_samples_total": 600,
+  "rtt_timeouts_total": 0,
+  "receive_goodput_mbps": {
+    "median": 1085.5032954280387,
+    "min": 1081.405240189764,
+    "max": 1099.6046653517196,
+    "runs": [
+      1081.405240189764,
+      1099.6046653517196,
+      1085.5032954280387
+    ]
+  },
+  "rtt_p50_ms": {
+    "median": 0.0619,
+    "min": 0.0602,
+    "max": 0.0622,
+    "runs": [
+      0.0622,
+      0.0602,
+      0.0619
+    ]
+  },
+  "rtt_p95_ms": {
+    "median": 0.0763,
+    "min": 0.0722,
+    "max": 0.0875,
+    "runs": [
+      0.0722,
+      0.0763,
+      0.0875
+    ]
+  },
+  "rtt_p99_ms": {
+    "median": 0.2042,
+    "min": 0.0917,
+    "max": 0.2127,
+    "runs": [
+      0.2042,
+      0.0917,
+      0.2127
+    ]
+  },
+  "delivery_pct": {
+    "median": 100,
+    "min": 100,
+    "max": 100,
+    "runs": [
+      100,
+      100,
+      100
+    ]
+  }
+}

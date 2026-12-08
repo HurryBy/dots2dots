@@ -1,0 +1,340 @@
+{
+  "product": "EasyTier",
+  "version": "2.6.4",
+  "timestamp": 1796457095,
+  "topology": "two official processes, no OS TUN, UDP application forwarding through an encrypted peer connection",
+  "payload_bytes": 1200,
+  "cases": [
+    {
+      "underlay": "baseline",
+      "status": "ok",
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 0.0304,
+      "rtt_p95_ms": 0.0536,
+      "rtt_p99_ms": 0.1152,
+      "offered_loads": [
+        {
+          "requested_load_mbps": 1.0,
+          "actual_send_mbps": 1.0015100977773026,
+          "sent_packets": 313,
+          "received_unique_packets": 313,
+          "throughput_seconds": 3.000269299998763,
+          "measurement_seconds": 3.3504777000016475,
+          "receive_goodput_mbps": 0.8968273389787141,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 5.0,
+          "actual_send_mbps": 5.001571657757077,
+          "sent_packets": 1563,
+          "received_unique_packets": 1563,
+          "throughput_seconds": 3.000017000002117,
+          "measurement_seconds": 3.350173900002119,
+          "receive_goodput_mbps": 4.47881227896573,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 10.0,
+          "actual_send_mbps": 9.99876815176863,
+          "sent_packets": 3125,
+          "received_unique_packets": 3125,
+          "throughput_seconds": 3.000369599998521,
+          "measurement_seconds": 3.3509047999978065,
+          "receive_goodput_mbps": 8.952805821287324,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 25.0,
+          "actual_send_mbps": 24.995800436753562,
+          "sent_packets": 7812,
+          "received_unique_packets": 7812,
+          "throughput_seconds": 3.0003120000001218,
+          "measurement_seconds": 3.35073790000024,
+          "receive_goodput_mbps": 22.381696879363385,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 50.0,
+          "actual_send_mbps": 49.994718891176916,
+          "sent_packets": 15625,
+          "received_unique_packets": 15625,
+          "throughput_seconds": 3.000316900001053,
+          "measurement_seconds": 3.35071120000066,
+          "receive_goodput_mbps": 44.766615517317774,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 100.0,
+          "actual_send_mbps": 99.98037718471167,
+          "sent_packets": 31250,
+          "received_unique_packets": 31250,
+          "throughput_seconds": 3.000588799997786,
+          "measurement_seconds": 3.351018399996974,
+          "receive_goodput_mbps": 89.52502319899853,
+          "delivery_pct": 100.0
+        }
+      ],
+      "best_measured_load_with_at_least_99pct_delivery": {
+        "requested_load_mbps": 100.0,
+        "actual_send_mbps": 99.98037718471167,
+        "sent_packets": 31250,
+        "received_unique_packets": 31250,
+        "throughput_seconds": 3.000588799997786,
+        "measurement_seconds": 3.351018399996974,
+        "receive_goodput_mbps": 89.52502319899853,
+        "delivery_pct": 100.0
+      }
+    },
+    {
+      "underlay": "udp",
+      "status": "ok",
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 0.1142,
+      "rtt_p95_ms": 0.1536,
+      "rtt_p99_ms": 0.2739,
+      "offered_loads": [
+        {
+          "requested_load_mbps": 1.0,
+          "actual_send_mbps": 1.0015622077194424,
+          "sent_packets": 313,
+          "received_unique_packets": 313,
+          "throughput_seconds": 3.0001131999997597,
+          "measurement_seconds": 3.3505971000013233,
+          "receive_goodput_mbps": 0.8967953801424866,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 5.0,
+          "actual_send_mbps": 5.001443121401022,
+          "sent_packets": 1563,
+          "received_unique_packets": 1563,
+          "throughput_seconds": 3.000094099999842,
+          "measurement_seconds": 3.3501629999991565,
+          "receive_goodput_mbps": 4.478826851112551,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 10.0,
+          "actual_send_mbps": 9.999534688328986,
+          "sent_packets": 3125,
+          "received_unique_packets": 3125,
+          "throughput_seconds": 3.0001395999970555,
+          "measurement_seconds": 3.350455599997076,
+          "receive_goodput_mbps": 8.954006135770365,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 25.0,
+          "actual_send_mbps": 25.001414808428894,
+          "sent_packets": 7814,
+          "received_unique_packets": 5506,
+          "throughput_seconds": 3.000406200000725,
+          "measurement_seconds": 3.3507314000016777,
+          "receive_goodput_mbps": 15.77494394208188,
+          "delivery_pct": 70.46327105195802
+        },
+        {
+          "requested_load_mbps": 50.0,
+          "actual_send_mbps": 49.99595199439573,
+          "sent_packets": 15625,
+          "received_unique_packets": 4209,
+          "throughput_seconds": 3.000242900001467,
+          "measurement_seconds": 3.3503029000021343,
+          "receive_goodput_mbps": 12.060521453142119,
+          "delivery_pct": 26.9376
+        },
+        {
+          "requested_load_mbps": 100.0,
+          "actual_send_mbps": 99.99694009361585,
+          "sent_packets": 31250,
+          "received_unique_packets": 4419,
+          "throughput_seconds": 3.0000918000005186,
+          "measurement_seconds": 3.3502397000011115,
+          "receive_goodput_mbps": 12.662496955064418,
+          "delivery_pct": 14.1408
+        }
+      ],
+      "best_measured_load_with_at_least_99pct_delivery": {
+        "requested_load_mbps": 10.0,
+        "actual_send_mbps": 9.999534688328986,
+        "sent_packets": 3125,
+        "received_unique_packets": 3125,
+        "throughput_seconds": 3.0001395999970555,
+        "measurement_seconds": 3.350455599997076,
+        "receive_goodput_mbps": 8.954006135770365,
+        "delivery_pct": 100.0
+      }
+    },
+    {
+      "underlay": "tcp",
+      "status": "ok",
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 0.12,
+      "rtt_p95_ms": 0.2026,
+      "rtt_p99_ms": 0.33,
+      "offered_loads": [
+        {
+          "requested_load_mbps": 1.0,
+          "actual_send_mbps": 1.0015691182847815,
+          "sent_packets": 313,
+          "received_unique_packets": 313,
+          "throughput_seconds": 3.0000925000022107,
+          "measurement_seconds": 3.3502844000031473,
+          "receive_goodput_mbps": 0.8968790828614959,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 5.0,
+          "actual_send_mbps": 5.001580327119211,
+          "sent_packets": 1563,
+          "received_unique_packets": 1563,
+          "throughput_seconds": 3.0000117999989016,
+          "measurement_seconds": 3.35043179999775,
+          "receive_goodput_mbps": 4.478467521711702,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 10.0,
+          "actual_send_mbps": 9.998955109201114,
+          "sent_packets": 3125,
+          "received_unique_packets": 3125,
+          "throughput_seconds": 3.0003134999969916,
+          "measurement_seconds": 3.350443199997244,
+          "receive_goodput_mbps": 8.954039274572594,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 25.0,
+          "actual_send_mbps": 24.996915183238645,
+          "sent_packets": 7812,
+          "received_unique_packets": 5407,
+          "throughput_seconds": 3.0001781999999366,
+          "measurement_seconds": 3.3507215999998152,
+          "receive_goodput_mbps": 15.491349684200221,
+          "delivery_pct": 69.21402969790067
+        },
+        {
+          "requested_load_mbps": 50.0,
+          "actual_send_mbps": 49.99704017523819,
+          "sent_packets": 15625,
+          "received_unique_packets": 3734,
+          "throughput_seconds": 3.000177599999006,
+          "measurement_seconds": 3.350599500001408,
+          "receive_goodput_mbps": 10.698503357379757,
+          "delivery_pct": 23.8976
+        },
+        {
+          "requested_load_mbps": 100.0,
+          "actual_send_mbps": 99.99084750433379,
+          "sent_packets": 31250,
+          "received_unique_packets": 3197,
+          "throughput_seconds": 3.00027460000274,
+          "measurement_seconds": 3.350722200000746,
+          "receive_goodput_mbps": 9.159577597925953,
+          "delivery_pct": 10.2304
+        }
+      ],
+      "best_measured_load_with_at_least_99pct_delivery": {
+        "requested_load_mbps": 10.0,
+        "actual_send_mbps": 9.998955109201114,
+        "sent_packets": 3125,
+        "received_unique_packets": 3125,
+        "throughput_seconds": 3.0003134999969916,
+        "measurement_seconds": 3.350443199997244,
+        "receive_goodput_mbps": 8.954039274572594,
+        "delivery_pct": 100.0
+      }
+    },
+    {
+      "underlay": "quic",
+      "status": "ok",
+      "rtt_samples": 200,
+      "rtt_timeouts": 0,
+      "rtt_p50_ms": 0.1458,
+      "rtt_p95_ms": 0.2118,
+      "rtt_p99_ms": 0.2956,
+      "offered_loads": [
+        {
+          "requested_load_mbps": 1.0,
+          "actual_send_mbps": 1.0014586608007627,
+          "sent_packets": 313,
+          "received_unique_packets": 313,
+          "throughput_seconds": 3.0004234000007273,
+          "measurement_seconds": 3.350733200000832,
+          "receive_goodput_mbps": 0.896758954129578,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 5.0,
+          "actual_send_mbps": 5.001474963126048,
+          "sent_packets": 1563,
+          "received_unique_packets": 1563,
+          "throughput_seconds": 3.0000749999999243,
+          "measurement_seconds": 3.350347600000532,
+          "receive_goodput_mbps": 4.4785800733027274,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 10.0,
+          "actual_send_mbps": 9.999919333988261,
+          "sent_packets": 3125,
+          "received_unique_packets": 3125,
+          "throughput_seconds": 3.000024199998734,
+          "measurement_seconds": 3.350219500000094,
+          "receive_goodput_mbps": 8.954637151386397,
+          "delivery_pct": 100.0
+        },
+        {
+          "requested_load_mbps": 25.0,
+          "actual_send_mbps": 25.001258988371973,
+          "sent_packets": 7814,
+          "received_unique_packets": 4849,
+          "throughput_seconds": 3.000424899997597,
+          "measurement_seconds": 3.350534899997001,
+          "receive_goodput_mbps": 13.893423405331985,
+          "delivery_pct": 62.05528538520604
+        },
+        {
+          "requested_load_mbps": 50.0,
+          "actual_send_mbps": 49.99632193725327,
+          "sent_packets": 15625,
+          "received_unique_packets": 3688,
+          "throughput_seconds": 3.0002206999997725,
+          "measurement_seconds": 3.3506713999995554,
+          "receive_goodput_mbps": 10.566479303224035,
+          "delivery_pct": 23.6032
+        },
+        {
+          "requested_load_mbps": 100.0,
+          "actual_send_mbps": 99.99584350610444,
+          "sent_packets": 31250,
+          "received_unique_packets": 3827,
+          "throughput_seconds": 3.000124700000015,
+          "measurement_seconds": 3.350342300000193,
+          "receive_goodput_mbps": 10.965804897009443,
+          "delivery_pct": 12.2464
+        }
+      ],
+      "best_measured_load_with_at_least_99pct_delivery": {
+        "requested_load_mbps": 10.0,
+        "actual_send_mbps": 9.999919333988261,
+        "sent_packets": 3125,
+        "received_unique_packets": 3125,
+        "throughput_seconds": 3.000024199998734,
+        "measurement_seconds": 3.350219500000094,
+        "receive_goodput_mbps": 8.954637151386397,
+        "delivery_pct": 100.0
+      }
+    }
+  ],
+  "notes": [
+    "Separate application-gateway workload: includes EasyTier port forwarding, its user-space IP stack and a Python UDP fixture. Not equivalent to the D2D/WireGuard memory-TUN workload.",
+    "The baseline bypasses EasyTier and measures the same Python fixture over loopback UDP. It is a harness capacity check, not another VPN product.",
+    "AES-GCM; four EasyTier runtime threads; loopback peers; UPnP, external STUN and automatic hole punching disabled for this local benchmark.",
+    "RTT: 64-byte UDP application payload, 20 warmups. Goodput counts unique delivered UDP application bytes, includes a 350 ms drain, and excludes inner IP/UDP headers.",
+    "Offered-load sweep avoids interpreting an unpaced queue-overflow test as protocol capacity. The best >=99% delivery result is the best sampled load, not a proven maximum or a NAT success rate."
+  ]
+}

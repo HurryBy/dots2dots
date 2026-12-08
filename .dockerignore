@@ -1,0 +1,11 @@
+.git
+.tools
+.reference
+target
+dist
+**/node_modules
+**/gen/android/**/build
+**/.wrangler
+**/*.key
+**/*.jks
+**/.env

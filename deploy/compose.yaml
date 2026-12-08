@@ -1,0 +1,28 @@
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["relay", "--listen", "0.0.0.0:29800"]
+    environment:
+      D2D_RELAY_TOKEN: ${D2D_RELAY_TOKEN:?Set a random relay access token}
+    ports:
+      - "29801:29801/udp"
+      - "29802:29802/udp"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      D2D_DOMAIN: ${D2D_DOMAIN:?Set the public relay domain}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+volumes:
+  caddy_data:
+  caddy_config:

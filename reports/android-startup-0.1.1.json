@@ -1,0 +1,51 @@
+{
+  "apk": "Dots2Dots-0.1.1-android-arm64-test.apk",
+  "apk_sha256": "1d231005ae037789560f8d2674092e1ecbd985089e016fda24792abde384c462",
+  "version": "0.1.1",
+  "version_code": 1001,
+  "device_kind": "emulator",
+  "android_release": "15",
+  "android_api": "35",
+  "supported_abis": "x86_64,arm64-v8a,x86",
+  "webview": "Current WebView package (name, version): (com.android.webview, 110.0.5481.154.1)",
+  "cold_starts": [
+    {
+      "attempt": 1,
+      "process_alive": true,
+      "activity_resumed": true,
+      "launch_status_ok": true
+    },
+    {
+      "attempt": 2,
+      "process_alive": true,
+      "activity_resumed": true,
+      "launch_status_ok": true
+    },
+    {
+      "attempt": 3,
+      "process_alive": true,
+      "activity_resumed": true,
+      "launch_status_ok": true
+    },
+    {
+      "attempt": 4,
+      "process_alive": true,
+      "activity_resumed": true,
+      "launch_status_ok": true
+    },
+    {
+      "attempt": 5,
+      "process_alive": true,
+      "activity_resumed": true,
+      "launch_status_ok": true
+    }
+  ],
+  "requested_cold_starts": 5,
+  "settle_seconds": 6.0,
+  "main_ui_rendered": true,
+  "displayed_version_matches_package": true,
+  "background_return_same_process": true,
+  "new_application_crash": false,
+  "passed": true,
+  "scope": "Signed minified release APK; process and resumed activity after each cold start. Does not prove VPN/data-plane or physical-device coverage."
+}
