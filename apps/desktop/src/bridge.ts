@@ -5,7 +5,7 @@ import type { ConnectConfig, Snapshot, NatReport } from './types'
 import { initialSnapshot } from './types'
 
 export const nativeAvailable = isTauri()
-export async function version(): Promise<string> { return nativeAvailable ? getVersion() : '0.1.6' }
+export async function version(): Promise<string> { return nativeAvailable ? getVersion() : '0.2.0' }
 export async function defaultNodeName(): Promise<string> { return nativeAvailable ? invoke('default_node_name') : '我的设备' }
 export async function detectNat(): Promise<NatReport> {
   return nativeAvailable ? invoke('detect_nat') : { kind: 'unknown', label: '应用内自动检测', detail: '浏览器预览无法检测本机 UDP NAT。', mapping: 'unknown', filtering: 'unknown', samples: 0 }
@@ -20,8 +20,9 @@ export async function onStatus(callback: (s: Snapshot) => void): Promise<Unliste
   if (!nativeAvailable) return () => {}
   return listen<Snapshot>('network-status', event => callback(event.payload))
 }
-export async function prepareVpn(ip: string, config: ConnectConfig) {
-  await invoke('prepare_vpn', { address: ip, ip: config.ip })
+export async function prepareVpn(ip: string, ipv6: string | null | undefined, config: ConnectConfig) {
+  const useExit = Boolean(config.exit_node && config.exit_node.trim() && config.exit_node !== 'none')
+  await invoke('prepare_vpn', { address: ip, ip: config.ip, ipv6: ipv6 ?? null, useExitNode: useExit })
 }
 
 export async function exportDebug(): Promise<string> { return invoke("export_debug") }

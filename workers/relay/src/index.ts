@@ -5,10 +5,14 @@ import { authorize, credentialDigest, type AuthState } from './room-auth'
 import { sanitize, page, type DebugRecord } from './debug'
 
 type RelayEnv = Pick<Cloudflare.Env, 'NETWORKS'> & {
-  MAX_PEERS?: string; BYTES_PER_SECOND?: string; RELAY_TOKEN?: string; AUTO_ADMISSION?: string
+  MAX_PEERS?: string; BYTES_PER_SECOND?: string; RELAY_TOKEN?: string; AUTO_ADMISSION?: string; CLUSTER_RELAYS?: string
   ADMISSION_LIMIT?: Cloudflare.Env['ADMISSION_LIMIT']
 }
-interface Advert { id: string; public_key: string; name: string; device_type: string; platform: string; ip: string; revision: number; udp: string[]; tcp: string[]; quic: string[]; quic_fingerprint: string; direct_peers?: string[]; proof: string }
+interface Advert {
+  id: string; public_key: string; name: string; device_type: string; platform: string; version?: string
+  ip: string; ipv6?: string; mac?: string; tap_mode?: boolean; exit_node?: boolean
+  revision: number; udp: string[]; tcp: string[]; quic: string[]; quic_fingerprint: string; direct_peers?: string[]; proof: string
+}
 interface Attachment {
   network: string; joined: boolean; node?: string; publicKey?: string; address?: string; advert?: Advert
   lastSeen: number; tokens: number; updated: number; controls: number; controlUpdated: number
@@ -29,7 +33,7 @@ async function sameSecret(expected: string, actual: string): Promise<boolean> {
 export default {
   async fetch(request: Request, env: RelayEnv): Promise<Response> {
     const url = new URL(request.url)
-    if (url.pathname === '/health' || url.pathname === '/') return Response.json({ service: 'Dots2Dots Workers relay', version: '0.1.8', protocol: 1, auth_version: 2, debug_export: true, transport: 'wss', direct_udp: 'client-to-client' })
+    if (url.pathname === '/health' || url.pathname === '/') return Response.json({ service: 'Dots2Dots Workers relay', version: '0.2.0', protocol: 1, auth_version: 2, debug_export: true, transport: 'wss', direct_udp: 'client-to-client' })
     if (url.pathname === '/whoami') {
       const ip = request.headers.get('CF-Connecting-IP') ?? 'local'
       return Response.json({ ip }, { headers: { 'Cache-Control': 'no-store' } })
@@ -164,6 +168,7 @@ export class NetworkRoom {
           return result.error
         })
         if (authError) { await this.record(control.node_id, 'auth_rejected', { message: authError, source_ip: a.sourceIp }); throw new Error(authError) }
+        if (control.client_version !== undefined && (typeof control.client_version !== 'string' || control.client_version.length > 32)) throw new Error('Invalid client version')
         const online = this.active()
         if (online.length >= this.limit) throw new Error('网络节点已达上限')
         if (online.some(([, other]) => other.node === control.node_id)) throw new Error('此设备身份已在线')
@@ -171,9 +176,10 @@ export class NetworkRoom {
         a.joined = true; a.node = control.node_id; a.publicKey = control.public_key; a.address = lease.address; a.lastSeen = seconds()
         ws.serializeAttachment(a)
         await this.ctx.storage.put('network', this.state)
-        await this.record(control.node_id, 'relay_join', { name: control.name, address: lease.address, source_ip: a.sourceIp })
+        await this.record(control.node_id, 'relay_join', { name: control.name, client_version: control.client_version ?? '', address: lease.address, source_ip: a.sourceIp })
         const observedAddr = a.sourceIp && a.sourceIp !== 'local' && a.sourceIp !== 'unknown' ? a.sourceIp : undefined
-        this.send(ws, { type: 'welcome', lease, peers: online.flatMap(([, other]) => other.advert ? [other.advert] : []), udp_port: null, quic_port: null, quic_fingerprint: null, session_token: base64(crypto.getRandomValues(new Uint8Array(32))), ...(observedAddr ? { observed_addr: observedAddr } : {}) })
+        const clusterRelays = (this.env.CLUSTER_RELAYS ?? '').split(',').map(s => s.trim()).filter(Boolean)
+        this.send(ws, { type: 'welcome', lease, peers: online.flatMap(([, other]) => other.advert ? [other.advert] : []), udp_port: null, quic_port: null, quic_fingerprint: null, session_token: base64(crypto.getRandomValues(new Uint8Array(32))), relay_version: '0.2.0', ...(clusterRelays.length ? { cluster_relays: clusterRelays } : {}), ...(observedAddr ? { observed_addr: observedAddr } : {}) })
         return
       }
       a.lastSeen = seconds()
@@ -188,6 +194,11 @@ export class NetworkRoom {
         if (!peer || peer.id !== a.node || peer.public_key !== a.publicKey || peer.ip !== a.address) throw new Error('Advertisement mismatch')
         if (typeof peer.name !== 'string' || encoder.encode(peer.name).length > 96 || !Number.isSafeInteger(peer.revision) || peer.revision < 0) throw new Error('Invalid advertisement')
         if (!['phone', 'computer'].includes(peer.device_type) || typeof peer.platform !== 'string' || peer.platform.length > 24) throw new Error('Invalid device type')
+        if (peer.version !== undefined && (typeof peer.version !== 'string' || peer.version.length > 32)) throw new Error('Invalid peer version')
+        if (peer.ipv6 !== undefined && (typeof peer.ipv6 !== 'string' || peer.ipv6.length > 64)) throw new Error('Invalid IPv6 address')
+        if (peer.mac !== undefined && (typeof peer.mac !== 'string' || !/^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/.test(peer.mac))) throw new Error('Invalid MAC address')
+        if (peer.tap_mode !== undefined && typeof peer.tap_mode !== 'boolean') throw new Error('Invalid tap_mode')
+        if (peer.exit_node !== undefined && typeof peer.exit_node !== 'boolean') throw new Error('Invalid exit_node')
         if (![peer.udp, peer.tcp, peer.quic].every(list => Array.isArray(list) && list.length <= 24 && list.every(v => typeof v === 'string' && v.length <= 64))) throw new Error('Invalid candidates')
         if (peer.direct_peers !== undefined && (!Array.isArray(peer.direct_peers) || peer.direct_peers.length > 128 || !peer.direct_peers.every(v => typeof v === 'string' && /^[a-f0-9]{32}$/.test(v)))) throw new Error('Invalid direct peers')
         if (typeof peer.proof !== 'string' || peer.proof.length > 64 || !/^[a-f0-9]{64}$/.test(peer.quic_fingerprint)) throw new Error('Invalid authentication fields')

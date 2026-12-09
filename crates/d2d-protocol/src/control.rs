@@ -2,13 +2,17 @@ use crate::{
     address::Lease,
     config::IpConfig,
     crypto::{NetworkKey, mac, verify_mac},
-    frame::NodeId,
+    frame::{NodeId, parse_mac},
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 /// Compact authenticated NAT behavioral profile exchanged over the peer's E2E Noise session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,7 +82,17 @@ pub struct PeerAdvert {
     pub device_type: String,
     #[serde(default)]
     pub platform: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
     pub ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tap_mode: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exit_node: bool,
     pub revision: u64,
     pub udp: Vec<SocketAddr>,
     pub tcp: Vec<SocketAddr>,
@@ -106,12 +120,26 @@ impl PeerAdvert {
     pub fn verify(&self, key: &NetworkKey) -> Result<()> {
         ensure!(
             self.name.len() <= 96
+                && self.version.len() <= 32
                 && self.udp.len() <= crate::MAX_CANDIDATES
                 && self.tcp.len() <= crate::MAX_CANDIDATES
                 && self.quic.len() <= crate::MAX_CANDIDATES
                 && self.direct_peers.len() <= crate::MAX_PEERS,
             "invalid peer advertisement size"
         );
+        if let Some(mac_str) = &self.mac {
+            let parsed = parse_mac(mac_str)?;
+            ensure!(
+                parsed[0] & 0x01 == 0 && parsed != [0; 6],
+                "invalid peer unicast MAC"
+            );
+        }
+        if let Some(v6) = self.ipv6 {
+            ensure!(
+                (v6.octets()[0] & 0xfe) == 0xfc && !v6.is_unspecified() && !v6.is_multicast(),
+                "invalid peer overlay IPv6"
+            );
+        }
         ensure!(
             NodeId::from_public_key(&self.public_bytes()?) == self.id,
             "invalid peer identity"
@@ -141,6 +169,8 @@ impl PeerAdvert {
 pub enum Control {
     Hello {
         version: u8,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        client_version: String,
         network_id: String,
         node_id: NodeId,
         public_key: String,
@@ -162,6 +192,10 @@ pub enum Control {
         session_token: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observed_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        relay_version: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cluster_relays: Vec<String>,
     },
     Advertise {
         peer: PeerAdvert,
@@ -197,6 +231,19 @@ pub enum Control {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RelayStatusSnapshot {
+    pub url: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub healthy: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PeerSnapshot {
     pub id: String,
     pub name: String,
@@ -204,7 +251,19 @@ pub struct PeerSnapshot {
     pub device_type: String,
     #[serde(default)]
     pub platform: String,
+    #[serde(default)]
+    pub version: String,
     pub ip: String,
+    #[serde(default)]
+    pub ipv6: Option<String>,
+    #[serde(default)]
+    pub mac: Option<String>,
+    #[serde(default)]
+    pub tap_mode: bool,
+    #[serde(default)]
+    pub exit_node: bool,
+    #[serde(default)]
+    pub using_as_exit: bool,
     pub connected: bool,
     pub transport: Option<String>,
     pub endpoint: Option<String>,
@@ -261,7 +320,25 @@ pub struct NodeSnapshot {
     pub state: String,
     pub message: String,
     pub node_id: String,
+    #[serde(default)]
+    pub client_version: String,
+    #[serde(default)]
+    pub relay_version: String,
+    #[serde(default)]
+    pub active_relay: String,
+    #[serde(default)]
+    pub relays: Vec<RelayStatusSnapshot>,
     pub local_ip: Option<String>,
+    #[serde(default)]
+    pub local_ipv6: Option<String>,
+    #[serde(default)]
+    pub local_mac: Option<String>,
+    #[serde(default)]
+    pub dev_mode: String,
+    #[serde(default)]
+    pub advertise_exit_node: bool,
+    #[serde(default)]
+    pub active_exit_node: Option<String>,
     pub interface_name: Option<String>,
     pub network: String,
     pub peers: Vec<PeerSnapshot>,
@@ -297,7 +374,16 @@ impl Default for NodeSnapshot {
             state: "disconnected".into(),
             message: "尚未连接网络".into(),
             node_id: String::new(),
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            relay_version: String::new(),
+            active_relay: String::new(),
+            relays: vec![],
             local_ip: None,
+            local_ipv6: None,
+            local_mac: None,
+            dev_mode: "tun".into(),
+            advertise_exit_node: false,
+            active_exit_node: None,
             interface_name: None,
             network: String::new(),
             peers: vec![],

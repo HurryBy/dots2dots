@@ -1179,3 +1179,476 @@ async fn relay_udp_stun_and_cooperative_tcp_punch_sync_work_end_to_end() {
     b.stop().await;
     relay.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_propagation_and_single_relay_no_standby_keepalive() {
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let c = config(format!("ws://{}/connect", relay.http));
+    let mut a = start_node(c.clone()).unwrap();
+    let mut b = start_node(c).unwrap();
+    let sa = a.wait_online(Duration::from_secs(40)).await.unwrap();
+    let sb = b.wait_online(Duration::from_secs(40)).await.unwrap();
+    assert_eq!(sa.client_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(sa.relay_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(sb.client_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(sb.relay_version, env!("CARGO_PKG_VERSION"));
+
+    let aid = NodeId::parse(&sa.node_id).unwrap();
+    let bid = NodeId::parse(&sb.node_id).unwrap();
+    agreed_pair(&a, &b, false, Duration::from_secs(15)).await;
+
+    let peer_on_a = a.status.borrow().peers[0].clone();
+    assert_eq!(peer_on_a.version, env!("CARGO_PKG_VERSION"));
+    assert!(
+        !peer_on_a.paths.iter().any(|p| p.transport.starts_with("relay_")),
+        "direct-pinned peer must not keep standby relay paths alive: {:?}",
+        peer_on_a.paths
+    );
+
+    // Force RelayUdp and verify RelayTcp / RelayQuic are NOT kept alive in standby.
+    a.force_path_for_test(Some("relay_udp".into())).await.unwrap();
+    b.force_path_for_test(Some("relay_udp".into())).await.unwrap();
+    wait_peer(&a, bid, Some("relay_udp"), Duration::from_secs(12))
+        .await
+        .unwrap();
+    wait_peer(&b, aid, Some("relay_udp"), Duration::from_secs(12))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pa = a.status.borrow().peers[0].clone();
+            if pa.selection_revision > 0 && pa.transport.as_deref() == Some("relay_udp") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pa = a.status.borrow().peers[0].clone();
+    assert!(
+        pa.paths.iter().any(|p| p.transport == "relay_udp" && p.active)
+            && pa
+                .paths
+                .iter()
+                .filter(|p| p.transport.starts_with("relay_"))
+                .all(|p| p.transport == "relay_udp"),
+        "only the selected relay path may stay alive without standby TCP/QUIC relays, got: {:?}",
+        pa.paths
+    );
+
+    a.stop().await;
+    b.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dual_stack_ipv6_overlay_delivers_packets_and_rejects_spoofing() {
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let c = config(format!("ws://{}/connect", relay.http));
+    let mut a = start_node(c.clone()).unwrap();
+    let mut b = start_node(c).unwrap();
+    let sa = a.wait_online(Duration::from_secs(40)).await.unwrap();
+    let sb = b.wait_online(Duration::from_secs(40)).await.unwrap();
+    let bid = NodeId::parse(&sb.node_id).unwrap();
+    wait_peer(&a, bid, None, Duration::from_secs(15))
+        .await
+        .unwrap();
+
+    let a_v6: std::net::Ipv6Addr = sa.local_ipv6.expect("local_ipv6 assigned").parse().unwrap();
+    let b_v6: std::net::Ipv6Addr = sb.local_ipv6.expect("peer_ipv6 assigned").parse().unwrap();
+    assert_ne!(a_v6, b_v6);
+    assert_eq!(a_v6.segments()[0] & 0xfe00, 0xfc00);
+
+    let payload = b"ipv6-overlay-e2e-payload";
+    let mut pkt = Vec::with_capacity(40 + payload.len());
+    pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+    pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    pkt.push(59);
+    pkt.push(64);
+    pkt.extend_from_slice(&a_v6.octets());
+    pkt.extend_from_slice(&b_v6.octets());
+    pkt.extend_from_slice(payload);
+
+    a.send_ip(pkt.clone()).await.unwrap();
+    let rx = tokio::time::timeout(Duration::from_secs(3), b.inbox.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx.payload, pkt);
+
+    let mut spoofed = pkt.clone();
+    spoofed[23] ^= 0xff;
+    assert!(a.send_ip(spoofed).await.is_err());
+
+    a.stop().await;
+    b.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tap_layer2_ethernet_bridging_mac_learning_and_tun_proxy_arp_interop() {
+    use d2d_protocol::{config::TunnelMode, frame::parse_mac};
+
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let base = config(format!("ws://{}/connect", relay.http));
+
+    let mut cfg_tap_a = base.clone();
+    cfg_tap_a.node_name = "tap-a".into();
+    cfg_tap_a.dev_mode = TunnelMode::Tap;
+
+    let mut cfg_tap_b = base.clone();
+    cfg_tap_b.node_name = "tap-b".into();
+    cfg_tap_b.dev_mode = TunnelMode::Tap;
+
+    let mut cfg_tun_c = base;
+    cfg_tun_c.node_name = "tun-c".into();
+    cfg_tun_c.dev_mode = TunnelMode::Tun;
+
+    let mut tap_a = start_node(cfg_tap_a).unwrap();
+    let mut tap_b = start_node(cfg_tap_b).unwrap();
+    let mut tun_c = start_node(cfg_tun_c).unwrap();
+
+    let sa = tap_a.wait_online(Duration::from_secs(40)).await.unwrap();
+    let sb = tap_b.wait_online(Duration::from_secs(40)).await.unwrap();
+    let sc = tun_c.wait_online(Duration::from_secs(40)).await.unwrap();
+
+    let id_b = NodeId::parse(&sb.node_id).unwrap();
+    let id_c = NodeId::parse(&sc.node_id).unwrap();
+    wait_peer(&tap_a, id_b, None, Duration::from_secs(15)).await.unwrap();
+    wait_peer(&tap_a, id_c, None, Duration::from_secs(15)).await.unwrap();
+    wait_peer(&tap_b, NodeId::parse(&sa.node_id).unwrap(), None, Duration::from_secs(15))
+        .await
+        .unwrap();
+    wait_peer(&tun_c, NodeId::parse(&sa.node_id).unwrap(), None, Duration::from_secs(15))
+        .await
+        .unwrap();
+
+    let mac_a = parse_mac(sa.local_mac.as_deref().unwrap()).unwrap();
+    let mac_b = parse_mac(sb.local_mac.as_deref().unwrap()).unwrap();
+    let mac_c = parse_mac(sc.local_mac.as_deref().unwrap()).unwrap();
+
+    // 1. Full 1514-byte L2 Ethernet frame (custom EtherType 0x88b5) between TAP A and TAP B
+    let mut big_eth = Vec::with_capacity(1514);
+    big_eth.extend_from_slice(&mac_b);
+    big_eth.extend_from_slice(&mac_a);
+    big_eth.extend_from_slice(&0x88b5u16.to_be_bytes());
+    big_eth.extend((0..1500).map(|i| (i % 251) as u8));
+    tap_a.send_ethernet(big_eth.clone()).await.unwrap();
+    let rx_b = tokio::time::timeout(Duration::from_secs(3), tap_b.inbox.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_b.payload, big_eth);
+
+    // 2. Dynamic MAC learning: Bridged container behind TAP B sends from secondary MAC `02:bb:cc:dd:ee:01`
+    let container_mac = [0x02, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+    let mut from_container = Vec::new();
+    from_container.extend_from_slice(&mac_a);
+    from_container.extend_from_slice(&container_mac);
+    from_container.extend_from_slice(&0x88b5u16.to_be_bytes());
+    from_container.extend_from_slice(b"bridged-vm-hello");
+    tap_b.send_ethernet(from_container.clone()).await.unwrap();
+    let rx_a = tokio::time::timeout(Duration::from_secs(3), tap_a.inbox.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_a.payload, from_container);
+
+    let mut reply_to_container = Vec::new();
+    reply_to_container.extend_from_slice(&container_mac);
+    reply_to_container.extend_from_slice(&mac_a);
+    reply_to_container.extend_from_slice(&0x88b5u16.to_be_bytes());
+    reply_to_container.extend_from_slice(b"bridged-vm-ack");
+    tap_a.send_ethernet(reply_to_container.clone()).await.unwrap();
+    let rx_b2 = tokio::time::timeout(Duration::from_secs(3), tap_b.inbox.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_b2.payload, reply_to_container);
+
+    // 3. Proxy ARP on TAP A for L3-only TUN peer C + L2<->L3 seamless translation
+    let ip_a: std::net::Ipv4Addr = sa.local_ip.unwrap().parse().unwrap();
+    let ip_c: std::net::Ipv4Addr = sc.local_ip.unwrap().parse().unwrap();
+    let mut arp_req = Vec::with_capacity(42);
+    arp_req.extend_from_slice(&[0xff; 6]);
+    arp_req.extend_from_slice(&mac_a);
+    arp_req.extend_from_slice(&0x0806u16.to_be_bytes());
+    arp_req.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01]);
+    arp_req.extend_from_slice(&mac_a);
+    arp_req.extend_from_slice(&ip_a.octets());
+    arp_req.extend_from_slice(&[0u8; 6]);
+    arp_req.extend_from_slice(&ip_c.octets());
+    tap_a.send_ethernet(arp_req).await.unwrap();
+
+    let arp_reply = tokio::time::timeout(Duration::from_secs(3), tap_a.inbox.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .payload;
+    assert_eq!(&arp_reply[12..14], &0x0806u16.to_be_bytes());
+    assert_eq!(&arp_reply[20..22], &[0x00, 0x02]);
+    assert_eq!(&arp_reply[22..28], &mac_c);
+
+    let l3_pkt = crate::benchmark::ipv4_packet(ip_a, ip_c, 128, 7, 42);
+    let mut eth_ipv4 = Vec::with_capacity(14 + l3_pkt.len());
+    eth_ipv4.extend_from_slice(&mac_c);
+    eth_ipv4.extend_from_slice(&mac_a);
+    eth_ipv4.extend_from_slice(&0x0800u16.to_be_bytes());
+    eth_ipv4.extend_from_slice(&l3_pkt);
+    tap_a.send_ethernet(eth_ipv4).await.unwrap();
+    let rx_c = tokio::time::timeout(Duration::from_secs(3), tun_c.inbox.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_c.payload, l3_pkt);
+
+    let l3_back = crate::benchmark::ipv4_packet(ip_c, ip_a, 128, 8, 43);
+    tun_c.send_ip(l3_back.clone()).await.unwrap();
+    let rx_a_from_c = tokio::time::timeout(Duration::from_secs(3), tap_a.inbox.lock().await.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .payload;
+    assert_eq!(&rx_a_from_c[0..6], &mac_a);
+    assert_eq!(&rx_a_from_c[6..12], &mac_c);
+    assert_eq!(&rx_a_from_c[12..14], &0x0800u16.to_be_bytes());
+    assert_eq!(&rx_a_from_c[14..], l3_back.as_slice());
+
+    tap_a.stop().await;
+    tap_b.stop().await;
+    tun_c.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internet_exit_node_routes_external_udp_and_tcp_end_to_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_target = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        if let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+            let mut out = b"udp-exit:".to_vec();
+            out.extend_from_slice(&buf[..n]);
+            let _ = udp_echo.send_to(&out, peer).await;
+        }
+    });
+
+    let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_target = tcp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = tcp_echo.accept().await {
+            let mut buf = [0u8; 512];
+            if let Ok(n) = s.read(&mut buf).await {
+                let mut out = b"tcp-exit:".to_vec();
+                out.extend_from_slice(&buf[..n]);
+                let _ = s.write_all(&out).await;
+            }
+        }
+    });
+
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let base = config(format!("ws://{}/connect", relay.http));
+
+    let mut cfg_exit = base.clone();
+    cfg_exit.node_name = "exit-gw".into();
+    cfg_exit.advertise_exit_node = true;
+
+    let mut cfg_client = base;
+    cfg_client.node_name = "road-warrior".into();
+    cfg_client.exit_node = Some("auto".into());
+
+    let mut exit_node = start_node(cfg_exit).unwrap();
+    let mut client = start_node(cfg_client).unwrap();
+
+    let s_exit = exit_node.wait_online(Duration::from_secs(40)).await.unwrap();
+    let s_client = client.wait_online(Duration::from_secs(40)).await.unwrap();
+    let exit_id = NodeId::parse(&s_exit.node_id).unwrap();
+    wait_peer(&client, exit_id, None, Duration::from_secs(15)).await.unwrap();
+    wait_peer(&exit_node, NodeId::parse(&s_client.node_id).unwrap(), None, Duration::from_secs(15))
+        .await
+        .unwrap();
+
+    let client_ip: std::net::Ipv4Addr = s_client.local_ip.unwrap().parse().unwrap();
+
+    let msg = b"ping-internet";
+    let udp_len = 8 + msg.len();
+    let total_len = 20 + udp_len;
+    let mut udp_pkt = vec![0u8; total_len];
+    udp_pkt[0] = 0x45;
+    udp_pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    udp_pkt[8] = 64;
+    udp_pkt[9] = 17;
+    udp_pkt[12..16].copy_from_slice(&client_ip.octets());
+    udp_pkt[16..20].copy_from_slice(&[127, 0, 0, 1]);
+    udp_pkt[20..22].copy_from_slice(&40001u16.to_be_bytes());
+    udp_pkt[22..24].copy_from_slice(&udp_target.port().to_be_bytes());
+    udp_pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp_pkt[28..].copy_from_slice(msg);
+    client.send_ip(udp_pkt).await.unwrap();
+
+    let mut client_rx = client.inbox.lock().await;
+    let reply_udp = tokio::time::timeout(Duration::from_secs(5), client_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .payload;
+    assert_eq!(reply_udp[9], 17);
+    assert_eq!(&reply_udp[16..20], &client_ip.octets());
+    assert_eq!(&reply_udp[28..], b"udp-exit:ping-internet");
+
+    let build_tcp = |seq: u32, ack: u32, flags: u8, payload: &[u8]| -> Vec<u8> {
+        let tcp_len = 20 + payload.len();
+        let ip_len = 20 + tcp_len;
+        let mut p = vec![0u8; ip_len];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&client_ip.octets());
+        p[16..20].copy_from_slice(&[127, 0, 0, 1]);
+        p[20..22].copy_from_slice(&40002u16.to_be_bytes());
+        p[22..24].copy_from_slice(&tcp_target.port().to_be_bytes());
+        p[24..28].copy_from_slice(&seq.to_be_bytes());
+        p[28..32].copy_from_slice(&ack.to_be_bytes());
+        p[32] = 5 << 4;
+        p[33] = flags;
+        p[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        p[40..].copy_from_slice(payload);
+        let mut sum = 0u32;
+        for c in client_ip.octets().chunks_exact(2).chain([127u8, 0, 0, 1].chunks_exact(2)) {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        sum += 6u32 + tcp_len as u32;
+        let mut i = 20;
+        while i + 1 < p.len() {
+            sum += u16::from_be_bytes([p[i], p[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < p.len() {
+            sum += (p[i] as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        p[36..38].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        p
+    };
+
+    client.send_ip(build_tcp(1000, 0, 0x02, &[])).await.unwrap();
+    let syn_ack = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pkt = client_rx.recv().await.unwrap().payload;
+            if pkt.get(9) == Some(&6) && (pkt[33] & 0x12) == 0x12 {
+                return pkt;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let srv_isn = u32::from_be_bytes(syn_ack[24..28].try_into().unwrap());
+    client
+        .send_ip(build_tcp(1001, srv_isn.wrapping_add(1), 0x18, b"hello-web"))
+        .await
+        .unwrap();
+
+    let tcp_data = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pkt = client_rx.recv().await.unwrap().payload;
+            if pkt.get(9) == Some(&6) {
+                let ihl = (pkt[0] & 0x0f) as usize * 4;
+                let doff = (pkt[ihl + 12] >> 4) as usize * 4;
+                if pkt.len() > ihl + doff {
+                    return pkt[ihl + doff..].to_vec();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tcp_data, b"tcp-exit:hello-web");
+    drop(client_rx);
+
+    client.stop().await;
+    exit_node.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_relay_cluster_federates_peers_and_forwards_encrypted_traffic() {
+    let secret = Some("test-cluster-shared-secret-020".to_string());
+    let mut rc1 = relay_config();
+    rc1.relay_id = "relay-node-1".into();
+    rc1.cluster_secret = secret.clone();
+    let relay1 = spawn_relay(rc1).await.unwrap();
+
+    let mut rc2 = relay_config();
+    rc2.relay_id = "relay-node-2".into();
+    rc2.public_url = Some(format!("ws://{}/connect", relay1.http));
+    rc2.cluster_peers = vec![format!("ws://{}/cluster", relay1.http)];
+    rc2.cluster_secret = secret;
+    let relay2 = spawn_relay(rc2).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let room = format!("cluster-room-{}", rand::random::<u64>());
+    let mut cfg_a = config(format!("ws://{}/connect", relay1.http));
+    cfg_a.network = room.clone();
+    cfg_a.node_name = "peer-on-relay-1".into();
+    cfg_a.transport = Some("relay_tcp".into());
+
+    let mut cfg_b = config(format!("ws://{}/connect", relay2.http));
+    cfg_b.network = room;
+    cfg_b.node_name = "peer-on-relay-2".into();
+    cfg_b.transport = Some("relay_tcp".into());
+
+    let mut a = start_node(cfg_a).unwrap();
+    let mut b = start_node(cfg_b).unwrap();
+
+    let sa = a.wait_online(Duration::from_secs(40)).await.unwrap();
+    let sb = b.wait_online(Duration::from_secs(40)).await.unwrap();
+    assert_ne!(sa.local_ip, sb.local_ip, "cluster must prevent duplicate DHCP leases");
+
+    let aid = NodeId::parse(&sa.node_id).unwrap();
+    let bid = NodeId::parse(&sb.node_id).unwrap();
+    wait_peer(&a, bid, Some("relay_tcp"), Duration::from_secs(15))
+        .await
+        .unwrap();
+    wait_peer(&b, aid, Some("relay_tcp"), Duration::from_secs(15))
+        .await
+        .unwrap();
+
+    assert_eq!(a.status.borrow().peers[0].version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(b.status.borrow().peers[0].version, env!("CARGO_PKG_VERSION"));
+
+    a.send_application(bid, b"cross-relay-a-to-b".to_vec())
+        .await
+        .unwrap();
+    b.send_application(aid, b"cross-relay-b-to-a".to_vec())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), b.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"cross-relay-a-to-b"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), a.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"cross-relay-b-to-a"
+    );
+
+    a.stop().await;
+    b.stop().await;
+    relay1.stop().await;
+    relay2.stop().await;
+}

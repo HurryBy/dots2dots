@@ -21,4 +21,16 @@ describe('network form validation', () => {
   it('rejects wrong order in a custom DHCP pool', () => {
     expect(validateIp({ ...defaultIp(), pool_start: '10.77.0.80', pool_end: '10.77.0.20' })).not.toBeNull()
   })
+  it('validates multi-relay cluster URLs and ULA IPv6 /64 prefix', () => {
+    const config = {
+      relay: 'ws://117.72.222.251:6969, wss://backup-relay.example.com',
+      relays: ['wss://relay-eu.example.com'],
+      network: 'private',
+      password: 'eightchars',
+      node_name: '我的电脑',
+      ip: { ...defaultIp(), enable_ipv6: true, ipv6_cidr: 'fd77:d2d0::/64' },
+    }
+    expect(validateConnection(config)).toBeNull()
+    expect(validateIp({ ...defaultIp(), ipv6_cidr: '2001:db8::/48' })).not.toBeNull()
+  })
 })

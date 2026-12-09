@@ -1,4 +1,4 @@
-//! Rendezvous, bounded leases and opaque E2E packet forwarding.
+//! Rendezvous, bounded leases, multi-relay cluster federation, and opaque E2E packet forwarding.
 use crate::transport::{canonical, make_quic_endpoint};
 use anyhow::{Context, Result, bail, ensure};
 use axum::serve::ListenerExt;
@@ -17,6 +17,7 @@ use d2d_protocol::{
     MAX_FRAME, MAX_PEERS, QUEUE_DEPTH, VERSION,
     address::LeasePool,
     carrier,
+    config::NodeConfig,
     control::{Control, PeerAdvert},
     crypto::{self, relay_unwrap, relay_wrap},
     frame::{Header, NodeId},
@@ -24,10 +25,10 @@ use d2d_protocol::{
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +36,7 @@ use tokio::{
     net::{TcpListener, UdpSocket},
     sync::{Semaphore, mpsc},
 };
+use tokio_tungstenite::{connect_async, tungstenite};
 use tokio_util::sync::CancellationToken;
 
 pub fn unix_seconds() -> u64 {
@@ -52,6 +54,10 @@ pub struct RelayConfig {
     pub access_token: Option<String>,
     pub max_connections: usize,
     pub bytes_per_second: u64,
+    pub relay_id: String,
+    pub public_url: Option<String>,
+    pub cluster_peers: Vec<String>,
+    pub cluster_secret: Option<String>,
 }
 impl Default for RelayConfig {
     fn default() -> Self {
@@ -62,6 +68,10 @@ impl Default for RelayConfig {
             access_token: None,
             max_connections: 512,
             bytes_per_second: 64 * 1024 * 1024,
+            relay_id: String::new(),
+            public_url: None,
+            cluster_peers: vec![],
+            cluster_secret: None,
         }
     }
 }
@@ -69,6 +79,7 @@ pub struct RelayHandle {
     pub http: SocketAddr,
     pub udp: SocketAddr,
     pub quic: SocketAddr,
+    pub relay_id: String,
     cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -114,8 +125,10 @@ impl Quota {
 }
 struct Client {
     network: String,
+    credential: String,
     public_key: String,
-    address: std::net::Ipv4Addr,
+    address: Ipv4Addr,
+    expires_at: u64,
     tx: mpsc::Sender<Message>,
     token: [u8; 32],
     generation: u64,
@@ -129,6 +142,60 @@ struct Client {
     controls: Quota,
     cancel: CancellationToken,
 }
+
+#[derive(Clone)]
+struct RemoteClient {
+    origin_relay: String,
+    network: String,
+    expires_at: u64,
+    advert: Option<PeerAdvert>,
+}
+
+struct ClusterLink {
+    generation: u64,
+    public_url: Option<String>,
+    tx: mpsc::Sender<ClusterOut>,
+}
+
+#[derive(Clone)]
+enum ClusterOut {
+    Text(String),
+    Binary(Bytes),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClusterMsg {
+    Auth {
+        relay_id: String,
+        public_url: Option<String>,
+        timestamp: u64,
+        mac: String,
+    },
+    Sync {
+        peers: Vec<ClusterPeerRecord>,
+    },
+    PeerUpsert {
+        record: ClusterPeerRecord,
+    },
+    PeerLeave {
+        origin_relay: String,
+        network_id: String,
+        node_id: NodeId,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ClusterPeerRecord {
+    origin_relay: String,
+    network_id: String,
+    credential: String,
+    node_id: NodeId,
+    address: Ipv4Addr,
+    expires_at: u64,
+    advert: Option<PeerAdvert>,
+}
+
 #[derive(Default)]
 struct Room {
     leases: LeasePool,
@@ -140,9 +207,12 @@ struct Room {
 #[derive(Default)]
 struct Registry {
     clients: HashMap<NodeId, Client>,
+    remote_clients: HashMap<NodeId, RemoteClient>,
+    cluster_links: HashMap<String, ClusterLink>,
     rooms: HashMap<String, Room>,
 }
 struct RelayState {
+    relay_id: String,
     registry: Mutex<Registry>,
     udp: Arc<UdpSocket>,
     quic: quinn::Endpoint,
@@ -154,12 +224,107 @@ struct RelayState {
 }
 type Shared = Arc<RelayState>;
 
-pub async fn spawn_relay(config: RelayConfig) -> Result<RelayHandle> {
+fn cluster_auth_mac(secret: &str, relay_id: &str, public_url: Option<&str>, ts: u64) -> [u8; 32] {
+    let msg = format!(
+        "D2D-CLUSTER-V1:{relay_id}:{ts}:{}",
+        public_url.unwrap_or("")
+    );
+    crypto::mac(secret.as_bytes(), msg.as_bytes())
+}
+
+fn make_cluster_auth(s: &RelayState) -> Result<String> {
+    let secret = s
+        .config
+        .cluster_secret
+        .as_deref()
+        .filter(|k| !k.is_empty())
+        .context("cluster not enabled")?;
+    let ts = unix_seconds();
+    let mac = B64.encode(cluster_auth_mac(
+        secret,
+        &s.relay_id,
+        s.config.public_url.as_deref(),
+        ts,
+    ));
+    Ok(serde_json::to_string(&ClusterMsg::Auth {
+        relay_id: s.relay_id.clone(),
+        public_url: s.config.public_url.clone(),
+        timestamp: ts,
+        mac,
+    })?)
+}
+
+fn verify_cluster_auth(s: &RelayState, msg: ClusterMsg) -> Result<(String, Option<String>)> {
+    let secret = s
+        .config
+        .cluster_secret
+        .as_deref()
+        .filter(|k| !k.is_empty())
+        .context("cluster disabled")?;
+    let ClusterMsg::Auth {
+        relay_id,
+        public_url,
+        timestamp,
+        mac,
+    } = msg
+    else {
+        bail!("expected cluster auth");
+    };
+    ensure!(
+        !relay_id.is_empty() && relay_id.len() <= 64 && relay_id != s.relay_id,
+        "invalid or self cluster relay_id"
+    );
+    let now = unix_seconds();
+    ensure!(now.abs_diff(timestamp) <= 300, "cluster clock skew too large");
+    let expected_msg = format!(
+        "D2D-CLUSTER-V1:{relay_id}:{timestamp}:{}",
+        public_url.as_deref().unwrap_or("")
+    );
+    crypto::verify_mac(secret.as_bytes(), expected_msg.as_bytes(), &B64.decode(mac)?)?;
+    let normalized_public = match public_url {
+        Some(u) if !u.trim().is_empty() => Some(NodeConfig::normalize_relay_str(&u)?.to_string()),
+        _ => None,
+    };
+    Ok((relay_id, normalized_public))
+}
+
+fn normalize_cluster_peer_url(raw: &str) -> Result<String> {
+    let mut url = NodeConfig::normalize_relay_str(raw)?;
+    url.set_path("/cluster");
+    Ok(url.to_string())
+}
+
+pub async fn spawn_relay(mut config: RelayConfig) -> Result<RelayHandle> {
     ensure!(
         config.max_connections > 0 && config.max_connections <= 16384,
         "invalid connection limit"
     );
     ensure!(config.bytes_per_second >= 1024, "bandwidth limit too small");
+    if !config.cluster_peers.is_empty() {
+        ensure!(
+            config
+                .cluster_secret
+                .as_deref()
+                .is_some_and(|s| s.len() >= 8),
+            "启用多中继集群 (--peers) 时必须配置至少 8 字符的 --cluster-secret"
+        );
+    }
+    if let Some(pub_url) = &config.public_url {
+        if !pub_url.trim().is_empty() {
+            config.public_url = Some(NodeConfig::normalize_relay_str(pub_url)?.to_string());
+        } else {
+            config.public_url = None;
+        }
+    }
+    let relay_id = if config.relay_id.trim().is_empty() {
+        let mut b = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut b);
+        hex::encode(b)
+    } else {
+        config.relay_id.trim().to_string()
+    };
+    config.relay_id = relay_id.clone();
+
     let listener = TcpListener::bind(config.listen)
         .await
         .context("无法监听中继 TCP 端口")?;
@@ -173,7 +338,15 @@ pub async fn spawn_relay(config: RelayConfig) -> Result<RelayHandle> {
     let (quic, fingerprint) = make_quic_endpoint(Some(config.quic_listen))?;
     let quic_addr = quic.local_addr()?;
     let cancel = CancellationToken::new();
+    let peer_urls: Vec<String> = config
+        .cluster_peers
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| normalize_cluster_peer_url(s))
+        .collect::<Result<Vec<_>>>()?;
+
     let state = Arc::new(RelayState {
+        relay_id: relay_id.clone(),
         registry: Mutex::default(),
         udp,
         quic,
@@ -188,11 +361,19 @@ pub async fn spawn_relay(config: RelayConfig) -> Result<RelayHandle> {
         .route("/", get(health))
         .route("/whoami", get(whoami))
         .route("/connect", get(upgrade))
+        .route("/cluster", get(upgrade_cluster))
         .with_state(state.clone());
     let task = tokio::spawn(async move {
         let udp_task = tokio::spawn(udp_loop(state.clone()));
         let quic_task = tokio::spawn(quic_loop(state.clone()));
         let cleanup_task = tokio::spawn(cleanup_loop(state.clone()));
+        let mut cluster_tasks = Vec::new();
+        for peer_url in peer_urls {
+            let st = state.clone();
+            cluster_tasks.push(tokio::spawn(async move {
+                cluster_dial_loop(st, peer_url).await;
+            }));
+        }
         let listener = listener.tap_io(|stream| {
             let _ = stream.set_nodelay(true);
             let socket = socket2::SockRef::from(&*stream);
@@ -206,12 +387,16 @@ pub async fn spawn_relay(config: RelayConfig) -> Result<RelayHandle> {
         .await;
         state.cancel.cancel();
         state.quic.close(0u32.into(), b"relay shutdown");
+        for t in cluster_tasks {
+            let _ = t.await;
+        }
         let _ = tokio::join!(udp_task, quic_task, cleanup_task);
     });
     Ok(RelayHandle {
         http,
         udp: udp_addr,
         quic: quic_addr,
+        relay_id,
         cancel,
         task: Some(task),
     })
@@ -219,15 +404,25 @@ pub async fn spawn_relay(config: RelayConfig) -> Result<RelayHandle> {
 #[derive(Serialize)]
 struct Health {
     service: &'static str,
+    version: &'static str,
     protocol: u8,
+    relay_id: String,
     clients: usize,
+    cluster_peers: usize,
     uptime_seconds: u64,
 }
 async fn health(State(s): State<Shared>) -> Json<Health> {
+    let (clients, cluster_peers) = {
+        let reg = s.registry.lock().unwrap();
+        (reg.clients.len(), reg.cluster_links.len())
+    };
     Json(Health {
         service: "Dots2Dots relay",
+        version: env!("CARGO_PKG_VERSION"),
         protocol: VERSION,
-        clients: s.registry.lock().unwrap().clients.len(),
+        relay_id: s.relay_id.clone(),
+        clients,
+        cluster_peers,
         uptime_seconds: s.started.elapsed().as_secs(),
     })
 }
@@ -252,6 +447,14 @@ async fn upgrade(
     ws.max_message_size(carrier::MAX_BYTES)
         .max_frame_size(carrier::MAX_BYTES)
         .on_upgrade(move |socket| serve_socket(s, socket, remote))
+}
+async fn upgrade_cluster(
+    State(s): State<Shared>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.max_message_size(carrier::MAX_BYTES)
+        .max_frame_size(carrier::MAX_BYTES)
+        .on_upgrade(move |socket| serve_inbound_cluster(s, socket))
 }
 fn json(control: &Control) -> Message {
     Message::Text(
@@ -284,14 +487,41 @@ fn batch_ws_messages(messages: Vec<Message>) -> Result<Vec<Message>> {
     emit(&mut packets, &mut output)?;
     Ok(output)
 }
+
 fn peers(reg: &Registry, network: &str) -> Vec<PeerAdvert> {
-    reg.rooms
-        .get(network)
-        .into_iter()
-        .flat_map(|r| r.clients.iter())
-        .filter_map(|id| reg.clients.get(id).and_then(|c| c.advert.clone()))
-        .collect()
+    let mut map = HashMap::<NodeId, PeerAdvert>::new();
+    for rc in reg.remote_clients.values() {
+        if rc.network == network {
+            if let Some(adv) = &rc.advert {
+                map.insert(adv.id, adv.clone());
+            }
+        }
+    }
+    if let Some(room) = reg.rooms.get(network) {
+        for id in &room.clients {
+            if let Some(adv) = reg.clients.get(id).and_then(|c| c.advert.clone()) {
+                map.insert(adv.id, adv);
+            }
+        }
+    }
+    map.into_values().collect()
 }
+
+fn cluster_public_urls(reg: &Registry, config: &RelayConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(own) = &config.public_url {
+        out.push(own.clone());
+    }
+    for link in reg.cluster_links.values() {
+        if let Some(u) = &link.public_url {
+            if !out.contains(u) {
+                out.push(u.clone());
+            }
+        }
+    }
+    out
+}
+
 fn broadcast_peers(reg: &Registry, network: &str) {
     let msg = json(&Control::Peers {
         peers: peers(reg, network),
@@ -304,6 +534,319 @@ fn broadcast_peers(reg: &Registry, network: &str) {
         }
     }
 }
+
+fn gossip_cluster(reg: &Registry, msg: &ClusterMsg) {
+    if reg.cluster_links.is_empty() {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string(msg) {
+        for link in reg.cluster_links.values() {
+            let _ = link.tx.try_send(ClusterOut::Text(text.clone()));
+        }
+    }
+}
+
+fn local_snapshot_records(reg: &Registry, origin_relay: &str) -> Vec<ClusterPeerRecord> {
+    reg.clients
+        .iter()
+        .map(|(id, c)| ClusterPeerRecord {
+            origin_relay: origin_relay.to_string(),
+            network_id: c.network.clone(),
+            credential: c.credential.clone(),
+            node_id: *id,
+            address: c.address,
+            expires_at: c.expires_at,
+            advert: c.advert.clone(),
+        })
+        .collect()
+}
+
+fn apply_cluster_upsert(reg: &mut Registry, rec: ClusterPeerRecord) {
+    if reg.clients.contains_key(&rec.node_id) {
+        return;
+    }
+    let room = reg.rooms.entry(rec.network_id.clone()).or_default();
+    if rec.credential.len() == 64 {
+        let _ = room.auth.join(&rec.node_id.to_string(), &rec.credential);
+    }
+    room.leases
+        .reserve_remote(rec.node_id, rec.address, rec.expires_at);
+    room.last_used = unix_seconds();
+    let network = rec.network_id.clone();
+    reg.remote_clients.insert(
+        rec.node_id,
+        RemoteClient {
+            origin_relay: rec.origin_relay,
+            network: rec.network_id,
+            expires_at: rec.expires_at,
+            advert: rec.advert,
+        },
+    );
+    broadcast_peers(reg, &network);
+}
+
+fn handle_cluster_text(s: &Shared, peer_relay: &str, text: &str) -> Result<()> {
+    ensure!(text.len() <= 262_144, "cluster control frame too large");
+    let msg: ClusterMsg = serde_json::from_str(text)?;
+    let mut reg = s.registry.lock().unwrap();
+    match msg {
+        ClusterMsg::Sync { peers: records } => {
+            for mut rec in records.into_iter().take(MAX_PEERS * 16) {
+                rec.origin_relay = peer_relay.to_string();
+                apply_cluster_upsert(&mut reg, rec);
+            }
+        }
+        ClusterMsg::PeerUpsert { mut record } => {
+            record.origin_relay = peer_relay.to_string();
+            apply_cluster_upsert(&mut reg, record);
+        }
+        ClusterMsg::PeerLeave {
+            network_id,
+            node_id,
+            ..
+        } => {
+            if reg
+                .remote_clients
+                .get(&node_id)
+                .is_some_and(|rc| rc.origin_relay == peer_relay)
+            {
+                reg.remote_clients.remove(&node_id);
+                broadcast_peers(&reg, &network_id);
+            }
+        }
+        ClusterMsg::Auth { .. } => {}
+    }
+    Ok(())
+}
+
+async fn deliver_from_cluster(s: &Shared, raw: Bytes) -> Result<()> {
+    ensure!(!raw.is_empty(), "empty cluster binary frame");
+    let (kind_tag, bytes) = if raw.len() > d2d_protocol::frame::HEADER_LEN
+        && raw[0] <= 2
+        && raw[1..5] == d2d_protocol::frame::MAGIC
+    {
+        (raw[0], raw.slice(1..))
+    } else {
+        (0u8, raw)
+    };
+    let h = Header::parse(&bytes)?;
+    let delivery = {
+        let mut reg = s.registry.lock().unwrap();
+        let src_net = reg
+            .remote_clients
+            .get(&h.source)
+            .map(|rc| rc.network.clone())
+            .or_else(|| reg.clients.get(&h.source).map(|c| c.network.clone()))
+            .context("unknown cluster packet source")?;
+        let destination = reg
+            .clients
+            .get_mut(&h.destination)
+            .context("cluster destination not on this relay")?;
+        ensure!(
+            destination.network == src_net,
+            "cross-network cluster routing denied"
+        );
+        match kind_tag {
+            1 if destination.udp.is_some() => {
+                let out = relay_wrap(
+                    crypto::RELAY_DATA,
+                    h.destination,
+                    destination.udp_tx,
+                    &destination.token,
+                    &bytes,
+                );
+                destination.udp_tx += 1;
+                Delivery::Udp(destination.udp.unwrap(), out)
+            }
+            2 if destination.quic.is_some() => {
+                Delivery::Quic(destination.quic.clone().unwrap(), bytes)
+            }
+            _ => Delivery::Tcp(destination.tx.clone(), bytes),
+        }
+    };
+    execute_delivery(s, delivery).await
+}
+
+fn register_cluster_link(
+    s: &Shared,
+    peer_relay: &str,
+    public_url: Option<String>,
+    is_outbound: bool,
+    tx: mpsc::Sender<ClusterOut>,
+) -> Option<u64> {
+    let mut reg = s.registry.lock().unwrap();
+    if reg.cluster_links.contains_key(peer_relay) {
+        // Deterministic tie-breaker when two relays dial each other simultaneously.
+        let keep_new = (is_outbound && s.relay_id < peer_relay.to_string())
+            || (!is_outbound && peer_relay < s.relay_id.as_str());
+        if !keep_new {
+            return None;
+        }
+    }
+    let generation: u64 = rand::random();
+    let sync = ClusterMsg::Sync {
+        peers: local_snapshot_records(&reg, &s.relay_id),
+    };
+    if let Ok(sync_json) = serde_json::to_string(&sync) {
+        let _ = tx.try_send(ClusterOut::Text(sync_json));
+    }
+    reg.cluster_links.insert(
+        peer_relay.to_string(),
+        ClusterLink {
+            generation,
+            public_url,
+            tx,
+        },
+    );
+    Some(generation)
+}
+
+fn unregister_cluster_link(s: &Shared, peer_relay: &str, generation: u64) {
+    let mut reg = s.registry.lock().unwrap();
+    if reg
+        .cluster_links
+        .get(peer_relay)
+        .is_some_and(|l| l.generation == generation)
+    {
+        reg.cluster_links.remove(peer_relay);
+        let mut affected = HashSet::new();
+        reg.remote_clients.retain(|_, rc| {
+            if rc.origin_relay == peer_relay {
+                affected.insert(rc.network.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for net in affected {
+            broadcast_peers(&reg, &net);
+        }
+    }
+}
+
+async fn serve_inbound_cluster(s: Shared, mut socket: WebSocket) {
+    let Ok(my_auth) = make_cluster_auth(&s) else {
+        return;
+    };
+    let incoming = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
+    let Some(Ok(Message::Text(text))) = incoming.ok().flatten() else {
+        return;
+    };
+    let Ok(msg) = serde_json::from_str::<ClusterMsg>(&text) else {
+        return;
+    };
+    let Ok((peer_relay, public_url)) = verify_cluster_auth(&s, msg) else {
+        return;
+    };
+    if socket.send(Message::Text(my_auth.into())).await.is_err() {
+        return;
+    }
+    let (tx, mut rx) = mpsc::channel::<ClusterOut>(QUEUE_DEPTH * 2);
+    let Some(generation) = register_cluster_link(&s, &peer_relay, public_url, false, tx) else {
+        return;
+    };
+    let (mut write, mut read) = socket.split();
+    loop {
+        tokio::select! {
+            _ = s.cancel.cancelled() => break,
+            out = rx.recv() => {
+                let Some(out) = out else { break; };
+                let msg = match out {
+                    ClusterOut::Text(t) => Message::Text(t.into()),
+                    ClusterOut::Binary(b) => Message::Binary(b),
+                };
+                if write.send(msg).await.is_err() { break; }
+            }
+            inc = read.next() => match inc {
+                Some(Ok(Message::Text(t))) => {
+                    if handle_cluster_text(&s, &peer_relay, &t).is_err() { break; }
+                }
+                Some(Ok(Message::Binary(b))) => {
+                    let _ = deliver_from_cluster(&s, b).await;
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    if write.send(Message::Pong(p)).await.is_err() { break; }
+                }
+                Some(Ok(Message::Pong(_))) => {}
+                _ => break,
+            }
+        }
+    }
+    unregister_cluster_link(&s, &peer_relay, generation);
+}
+
+async fn cluster_dial_loop(s: Shared, peer_url: String) {
+    let mut backoff = Duration::from_millis(500);
+    while !s.cancel.is_cancelled() {
+        if let Ok(my_auth) = make_cluster_auth(&s) {
+            if let Ok(Ok((mut ws, _))) =
+                tokio::time::timeout(Duration::from_secs(5), connect_async(&peer_url)).await
+            {
+                if ws
+                    .send(tungstenite::Message::Text(my_auth.into()))
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(Some(Ok(tungstenite::Message::Text(reply)))) =
+                        tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+                    {
+                        if let Ok(auth_msg) = serde_json::from_str::<ClusterMsg>(&reply) {
+                            if let Ok((peer_relay, public_url)) = verify_cluster_auth(&s, auth_msg)
+                            {
+                                let (tx, mut rx) = mpsc::channel::<ClusterOut>(QUEUE_DEPTH * 2);
+                                if let Some(generation) =
+                                    register_cluster_link(&s, &peer_relay, public_url, true, tx)
+                                {
+                                    backoff = Duration::from_millis(500);
+                                    let (mut write, mut read) = ws.split();
+                                    let mut ka = tokio::time::interval(Duration::from_secs(15));
+                                    loop {
+                                        tokio::select! {
+                                            _ = s.cancel.cancelled() => break,
+                                            _ = ka.tick() => {
+                                                if write.send(tungstenite::Message::Ping(Bytes::new())).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            out = rx.recv() => {
+                                                let Some(out) = out else { break; };
+                                                let msg = match out {
+                                                    ClusterOut::Text(t) => tungstenite::Message::Text(t.into()),
+                                                    ClusterOut::Binary(b) => tungstenite::Message::Binary(b),
+                                                };
+                                                if write.send(msg).await.is_err() { break; }
+                                            }
+                                            inc = read.next() => match inc {
+                                                Some(Ok(tungstenite::Message::Text(t))) => {
+                                                    if handle_cluster_text(&s, &peer_relay, &t).is_err() { break; }
+                                                }
+                                                Some(Ok(tungstenite::Message::Binary(b))) => {
+                                                    let _ = deliver_from_cluster(&s, b).await;
+                                                }
+                                                Some(Ok(tungstenite::Message::Ping(p))) => {
+                                                    if write.send(tungstenite::Message::Pong(p)).await.is_err() { break; }
+                                                }
+                                                Some(Ok(tungstenite::Message::Pong(_))) => {}
+                                                _ => break,
+                                            }
+                                        }
+                                    }
+                                    unregister_cluster_link(&s, &peer_relay, generation);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            _ = s.cancel.cancelled() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
 fn register(
     s: &Shared,
     hello: Control,
@@ -313,6 +856,7 @@ fn register(
 ) -> Result<(NodeId, u64, Control)> {
     let Control::Hello {
         version,
+        client_version,
         network_id,
         node_id,
         public_key,
@@ -326,6 +870,7 @@ fn register(
         bail!("first message must be hello");
     };
     ensure!(version == VERSION, "协议版本不兼容");
+    ensure!(client_version.len() <= 32, "invalid client version");
     ensure!(
         auth_version == 2 && credential.len() == 64 && hex::decode(&credential).is_ok(),
         "需升级客户端以使用网络密码校验"
@@ -359,6 +904,8 @@ fn register(
         !reg.clients.contains_key(&node_id),
         "此设备身份已在线；请先关闭旧连接"
     );
+    // If migrating from another cluster relay, drop stale remote record locally.
+    reg.remote_clients.remove(&node_id);
     ensure!(
         reg.rooms.contains_key(&network_id) || reg.rooms.len() < 1024,
         "中继网络数量已达上限"
@@ -368,7 +915,11 @@ fn register(
     room.debug.record(
         &node_id.to_string(),
         "relay_join",
-        serde_json::json!({"name":name,"source_addr":remote.to_string()}),
+        serde_json::json!({
+            "name": name,
+            "client_version": client_version,
+            "source_addr": remote.to_string()
+        }),
     );
     ensure!(room.clients.len() < MAX_PEERS, "网络节点已达上限");
     let lease = room.leases.allocate(node_id, &ip, unix_seconds())?;
@@ -381,8 +932,10 @@ fn register(
         node_id,
         Client {
             network: network_id.clone(),
+            credential: credential.clone(),
             public_key,
             address: lease.address,
+            expires_at: lease.expires_at,
             tx,
             token,
             generation,
@@ -397,6 +950,20 @@ fn register(
             cancel,
         },
     );
+    gossip_cluster(
+        &reg,
+        &ClusterMsg::PeerUpsert {
+            record: ClusterPeerRecord {
+                origin_relay: s.relay_id.clone(),
+                network_id: network_id.clone(),
+                credential,
+                node_id,
+                address: lease.address,
+                expires_at: lease.expires_at,
+                advert: None,
+            },
+        },
+    );
     let welcome = Control::Welcome {
         lease,
         peers: peers(&reg, &network_id),
@@ -405,6 +972,8 @@ fn register(
         quic_fingerprint: Some(s.fingerprint.clone()),
         session_token: B64.encode(token),
         observed_addr: Some(remote.to_string()),
+        relay_version: env!("CARGO_PKG_VERSION").into(),
+        cluster_relays: cluster_public_urls(&reg, &s.config),
     };
     Ok((node_id, generation, welcome))
 }
@@ -426,6 +995,14 @@ fn unregister(s: &Shared, id: NodeId, generation: u64) {
             room.clients.remove(&id);
             room.last_used = unix_seconds();
         }
+        gossip_cluster(
+            &reg,
+            &ClusterMsg::PeerLeave {
+                origin_relay: s.relay_id.clone(),
+                network_id: c.network.clone(),
+                node_id: id,
+            },
+        );
         broadcast_peers(&reg, &c.network);
     }
 }
@@ -505,6 +1082,9 @@ fn handle_control(s: &Shared, id: NodeId, remote: SocketAddr, control: Control) 
     ensure!(client.controls.consume(1), "控制消息过于频繁");
     client.last_seen = Instant::now();
     let network = client.network.clone();
+    let credential = client.credential.clone();
+    let address = client.address;
+    let expires_at = client.expires_at;
     match control {
         Control::Advertise { peer } => {
             ensure!(
@@ -517,6 +1097,7 @@ fn handle_control(s: &Shared, id: NodeId, remote: SocketAddr, control: Control) 
                     && peer.quic.len() <= 24
                     && peer.direct_peers.len() <= MAX_PEERS
                     && peer.name.len() <= 96
+                    && peer.version.len() <= 32
                     && peer.proof.len() <= 64
                     && peer.quic_fingerprint.len() == 64,
                 "invalid advertisement"
@@ -529,21 +1110,56 @@ fn handle_control(s: &Shared, id: NodeId, remote: SocketAddr, control: Control) 
                 return Ok(());
             }
             let advert_val = serde_json::to_value(&peer)?;
-            client.advert = Some(peer);
+            client.advert = Some(peer.clone());
             if let Some(room) = reg.rooms.get_mut(&network) {
                 room.debug.record(&id.to_string(), "advertise", advert_val);
             }
+            gossip_cluster(
+                &reg,
+                &ClusterMsg::PeerUpsert {
+                    record: ClusterPeerRecord {
+                        origin_relay: s.relay_id.clone(),
+                        network_id: network.clone(),
+                        credential,
+                        node_id: id,
+                        address,
+                        expires_at,
+                        advert: Some(peer),
+                    },
+                },
+            );
             broadcast_peers(&reg, &network);
         }
         Control::Heartbeat => {
             let tx = client.tx.clone();
-            let room = reg.rooms.get_mut(&network).context("missing network")?;
-            room.leases.renew(id, unix_seconds());
-            room.last_used = unix_seconds();
+            let current_adv = client.advert.clone();
+            let new_exp = {
+                let room = reg.rooms.get_mut(&network).context("missing network")?;
+                room.leases.renew(id, unix_seconds());
+                room.last_used = unix_seconds();
+                room.leases.leases[&id].expires_at
+            };
+            if let Some(c) = reg.clients.get_mut(&id) {
+                c.expires_at = new_exp;
+            }
             let _ = tx.try_send(json(&Control::HeartbeatAck {
-                expires_at: room.leases.leases[&id].expires_at,
+                expires_at: new_exp,
                 observed_addr: Some(remote.to_string()),
             }));
+            gossip_cluster(
+                &reg,
+                &ClusterMsg::PeerUpsert {
+                    record: ClusterPeerRecord {
+                        origin_relay: s.relay_id.clone(),
+                        network_id: network,
+                        credential,
+                        node_id: id,
+                        address,
+                        expires_at: new_exp,
+                        advert: current_adv,
+                    },
+                },
+            );
         }
         Control::DebugUpload { events } => {
             ensure!(events.len() <= 48, "too many diagnostic events");
@@ -591,6 +1207,7 @@ enum Delivery {
     Tcp(mpsc::Sender<Message>, Bytes),
     Udp(SocketAddr, Vec<u8>),
     Quic(quinn::Connection, Bytes),
+    Cluster(mpsc::Sender<ClusterOut>, Bytes),
 }
 fn prepare_delivery(s: &Shared, from: NodeId, bytes: Bytes, kind: ForwardKind) -> Result<Delivery> {
     let h = Header::parse(&bytes)?;
@@ -605,34 +1222,50 @@ fn prepare_delivery(s: &Shared, from: NodeId, bytes: Bytes, kind: ForwardKind) -
         "relay bandwidth quota exceeded"
     );
     let network = source.network.clone();
-    let destination = reg
-        .clients
-        .get_mut(&h.destination)
-        .context("destination offline")?;
-    ensure!(
-        destination.network == network,
-        "cross-network routing denied"
-    );
-    match kind {
-        ForwardKind::Udp if destination.udp.is_some() => {
-            let out = relay_wrap(
-                crypto::RELAY_DATA,
-                h.destination,
-                destination.udp_tx,
-                &destination.token,
-                &bytes,
-            );
-            destination.udp_tx += 1;
-            Ok(Delivery::Udp(destination.udp.unwrap(), out))
-        }
-        ForwardKind::Quic if destination.quic.is_some() => {
-            Ok(Delivery::Quic(destination.quic.clone().unwrap(), bytes))
-        }
-        _ => Ok(Delivery::Tcp(destination.tx.clone(), bytes)),
+    if let Some(destination) = reg.clients.get_mut(&h.destination) {
+        ensure!(
+            destination.network == network,
+            "cross-network routing denied"
+        );
+        return match kind {
+            ForwardKind::Udp if destination.udp.is_some() => {
+                let out = relay_wrap(
+                    crypto::RELAY_DATA,
+                    h.destination,
+                    destination.udp_tx,
+                    &destination.token,
+                    &bytes,
+                );
+                destination.udp_tx += 1;
+                Ok(Delivery::Udp(destination.udp.unwrap(), out))
+            }
+            ForwardKind::Quic if destination.quic.is_some() => {
+                Ok(Delivery::Quic(destination.quic.clone().unwrap(), bytes))
+            }
+            _ => Ok(Delivery::Tcp(destination.tx.clone(), bytes)),
+        };
     }
+    if let Some(remote) = reg.remote_clients.get(&h.destination) {
+        ensure!(
+            remote.network == network,
+            "cross-network cluster routing denied"
+        );
+        if let Some(link) = reg.cluster_links.get(&remote.origin_relay) {
+            let kind_tag: u8 = match kind {
+                ForwardKind::Tcp => 0,
+                ForwardKind::Udp => 1,
+                ForwardKind::Quic => 2,
+            };
+            let mut tagged = Vec::with_capacity(bytes.len() + 1);
+            tagged.push(kind_tag);
+            tagged.extend_from_slice(&bytes);
+            return Ok(Delivery::Cluster(link.tx.clone(), Bytes::from(tagged)));
+        }
+    }
+    bail!("destination offline")
 }
-async fn forward(s: &Shared, from: NodeId, bytes: Bytes, kind: ForwardKind) -> Result<()> {
-    match prepare_delivery(s, from, bytes, kind)? {
+async fn execute_delivery(s: &Shared, delivery: Delivery) -> Result<()> {
+    match delivery {
         Delivery::Tcp(tx, b) => {
             tx.try_send(Message::Binary(b))
                 .map_err(|_| anyhow::anyhow!("relay queue full"))?;
@@ -645,8 +1278,16 @@ async fn forward(s: &Shared, from: NodeId, bytes: Bytes, kind: ForwardKind) -> R
                 .await
                 .context("QUIC relay queue timed out")??;
         }
+        Delivery::Cluster(tx, b) => {
+            tx.try_send(ClusterOut::Binary(b))
+                .map_err(|_| anyhow::anyhow!("cluster queue full"))?;
+        }
     }
     Ok(())
+}
+async fn forward(s: &Shared, from: NodeId, bytes: Bytes, kind: ForwardKind) -> Result<()> {
+    let delivery = prepare_delivery(s, from, bytes, kind)?;
+    execute_delivery(s, delivery).await
 }
 async fn udp_loop(s: Shared) {
     let mut buf = [0u8; MAX_FRAME + 129];
@@ -759,6 +1400,7 @@ async fn cleanup_loop(s: Shared) {
                 let stale: Vec<_> = { let reg = s.registry.lock().unwrap(); reg.clients.iter().filter(|(_,c)| c.last_seen.elapsed() > Duration::from_secs(45)).map(|(id,c)| (*id,c.generation)).collect() };
                 for (id,generation) in stale { unregister(&s,id,generation); }
                 let mut reg = s.registry.lock().unwrap(); let now = unix_seconds();
+                reg.remote_clients.retain(|_, rc| rc.expires_at > now);
                 for room in reg.rooms.values_mut(){room.leases.leases.retain(|_,l|l.expires_at>now);}
             }
         }

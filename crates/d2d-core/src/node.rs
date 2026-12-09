@@ -1,6 +1,6 @@
 //! Single-owner session state, bounded queues and make-before-break path switching.
 use crate::{
-    device, diagnostics, discovery, nat, net_env, port_mapping, punch,
+    device, diagnostics, discovery, exit_nat, nat, net_env, port_mapping, punch,
     relay::unix_seconds,
     selection, tcp_punch,
     transport::{self, NetworkEvent, Route},
@@ -9,11 +9,11 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use d2d_protocol::{
-    MAX_PEERS, QUEUE_DEPTH, VERSION, carrier,
-    config::NodeConfig,
-    control::{Control, NodeSnapshot, PathSnapshot, PeerAdvert, PeerSnapshot},
+    Ipv6Net, MAX_PEERS, MAX_REASSEMBLED, QUEUE_DEPTH, Url, VERSION, carrier,
+    config::{NodeConfig, TunnelMode},
+    control::{Control, NodeSnapshot, PathSnapshot, PeerAdvert, PeerSnapshot, RelayStatusSnapshot},
     crypto::{self, Identity, NetworkKey, PendingHandshake, Session},
-    frame::{self, Header, NodeId},
+    frame::{self, Header, IpPacketInfo, NodeId},
     path::{PathKey, PathKind, Scheduler},
     replay::ReplayWindow,
     stun,
@@ -95,6 +95,10 @@ enum Command {
     },
     IpPacket {
         packet: Vec<u8>,
+        answer: oneshot::Sender<Result<()>>,
+    },
+    EthernetFrame {
+        frame: Vec<u8>,
         answer: oneshot::Sender<Result<()>>,
     },
     ForcePath(Option<String>, oneshot::Sender<()>),
@@ -238,6 +242,29 @@ impl NodeHandle {
             .context("node stopped")?;
         receive.await.context("node stopped")?
     }
+    /// In-memory dual-stack (IPv4/IPv6) TUN ingress.
+    pub async fn send_ip(&self, packet: Vec<u8>) -> Result<()> {
+        frame::inspect_ip(&packet)?;
+        let (answer, receive) = oneshot::channel();
+        self.commands
+            .send(Command::IpPacket { packet, answer })
+            .await
+            .context("node stopped")?;
+        receive.await.context("node stopped")?
+    }
+    /// In-memory Layer-2 TAP Ethernet II frame ingress.
+    pub async fn send_ethernet(&self, frame_bytes: Vec<u8>) -> Result<()> {
+        frame::inspect_ethernet(&frame_bytes)?;
+        let (answer, receive) = oneshot::channel();
+        self.commands
+            .send(Command::EthernetFrame {
+                frame: frame_bytes,
+                answer,
+            })
+            .await
+            .context("node stopped")?;
+        receive.await.context("node stopped")?
+    }
     pub async fn send_application(&self, peer: NodeId, payload: Vec<u8>) -> Result<()> {
         ensure!(
             payload.len() <= 1280,
@@ -300,6 +327,13 @@ pub fn start_node(mut config: NodeConfig) -> Result<NodeHandle> {
     let initial = NodeSnapshot {
         state: "connecting".into(),
         message: "正在建立加密网络…".into(),
+        client_version: env!("CARGO_PKG_VERSION").into(),
+        dev_mode: if config.dev_mode == TunnelMode::Tap && !cfg!(target_os = "android") {
+            "tap".into()
+        } else {
+            "tun".into()
+        },
+        advertise_exit_node: config.advertise_exit_node,
         network: config.network.trim().to_owned(),
         ..Default::default()
     };
@@ -351,8 +385,12 @@ pub fn start_node(mut config: NodeConfig) -> Result<NodeHandle> {
                 return;
             }
         };
-        status_tx.send_modify(|s| s.node_id = identity.id.to_string());
+        status_tx.send_modify(|s| {
+            s.node_id = identity.id.to_string();
+            s.local_mac = Some(frame::format_mac(identity.id.virtual_mac()));
+        });
         let mut attempts = 0u32;
+        let mut learned_relays: Vec<Url> = Vec::new();
         task_log.lock().unwrap().record("client_start",serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"node":identity.id.to_string(),"name":config.node_name}));
         loop {
             if run_cancel.is_cancelled() {
@@ -378,6 +416,7 @@ pub fn start_node(mut config: NodeConfig) -> Result<NodeHandle> {
             let started = Instant::now();
             let result = run_session(
                 &mut config,
+                &mut learned_relays,
                 &identity,
                 &key,
                 &status_tx,
@@ -436,6 +475,8 @@ pub fn start_node(mut config: NodeConfig) -> Result<NodeHandle> {
             s.message = "已断开网络".into();
             s.peers.clear();
             s.local_ip = None;
+            s.local_ipv6 = None;
+            s.active_exit_node = None;
             s.interface_name = None;
             s.tun_active = false;
             s.encrypted = false;
@@ -521,6 +562,7 @@ struct Peer {
     last_plan_rx: Instant,
     last_tcp_punch: Instant,
     tcp_punch_round: u64,
+    tcp_punch_rx_round: u64,
     dead_tcp_targets: HashMap<SocketAddr, (u8, Instant)>,
     witness_sent: HashSet<SocketAddr>,
     forward_tokens: f64,
@@ -621,6 +663,13 @@ impl Peer {
             self.restart_discovery();
         }
     }
+    fn peer_mac(&self) -> [u8; 6] {
+        self.advert
+            .mac
+            .as_deref()
+            .and_then(|s| frame::parse_mac(s).ok())
+            .unwrap_or_else(|| self.advert.id.virtual_mac())
+    }
 }
 struct FragmentSet {
     total: usize,
@@ -673,6 +722,15 @@ struct Engine<'a> {
     profile_revision: u64,
     nat_report: nat::NatReport,
     punch_slots: Arc<Semaphore>,
+    relay_version: String,
+    active_relay_url: String,
+    relay_statuses: Vec<RelayStatusSnapshot>,
+    ipv6_net: Option<Ipv6Net>,
+    local_mac: [u8; 6],
+    mac_table: HashMap<[u8; 6], (NodeId, Instant)>,
+    exit_nat: Option<Arc<exit_nat::ExitNat>>,
+    exit_rx: mpsc::Receiver<(NodeId, Vec<u8>)>,
+    last_relay_register: Option<Instant>,
     log: diagnostics::Shared,
     uploaded_seq: u64,
     export_pending: Option<(
@@ -694,8 +752,52 @@ struct Engine<'a> {
     blocked_direct_peers: HashSet<NodeId>,
 }
 
+async fn probe_relay_candidates(
+    urls: &[Url],
+    cancel: &CancellationToken,
+) -> Vec<(Url, Option<f64>)> {
+    if urls.len() <= 1 {
+        return urls.iter().cloned().map(|u| (u, None)).collect();
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, u) in urls.iter().cloned().enumerate() {
+        let c = cancel.clone();
+        set.spawn(async move {
+            let host = u.host_str().unwrap_or_default().to_owned();
+            let port = u.port_or_known_default().unwrap_or(443);
+            let t0 = Instant::now();
+            let probe = async {
+                let mut addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+                let first = addrs.next().context("no addr")?;
+                let stream = TcpStream::connect(first).await?;
+                drop(stream);
+                Ok::<f64, anyhow::Error>(t0.elapsed().as_secs_f64() * 1000.0)
+            };
+            let rtt = tokio::select! {
+                _ = c.cancelled() => None,
+                res = tokio::time::timeout(Duration::from_millis(2500), probe) => res.ok().and_then(Result::ok),
+            };
+            (idx, u, rtt)
+        });
+    }
+    let mut results = Vec::with_capacity(urls.len());
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            results.push(item);
+        }
+    }
+    results.sort_by(|a, b| match (a.2, b.2) {
+        (Some(ra), Some(rb)) => ra.total_cmp(&rb).then(a.0.cmp(&b.0)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.0.cmp(&b.0),
+    });
+    results.into_iter().map(|(_, u, rtt)| (u, rtt)).collect()
+}
+
 async fn run_session(
     config: &mut NodeConfig,
+    learned_relays: &mut Vec<Url>,
     identity: &Identity,
     key: &NetworkKey,
     status: &watch::Sender<NodeSnapshot>,
@@ -706,73 +808,127 @@ async fn run_session(
 ) -> Result<()> {
     let cancel = outer_cancel.child_token();
     let _guard = cancel.clone().drop_guard();
-    let mut url = config.relay_url()?;
-    let mut relay_token = url.fragment().map(str::to_owned);
-    url.set_fragment(None);
-    let query = url
-        .query_pairs()
-        .filter(|(k, _)| k != "network" && k != "node")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect::<Vec<_>>();
-    url.set_query(None);
-    url.query_pairs_mut()
-        .extend_pairs(query)
-        .append_pair("network", &key.id)
-        .append_pair("node", &identity.id.to_string());
-    let host = url.host_str().context("missing relay hostname")?.to_owned();
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addresses = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await??
-    .collect::<Vec<_>>();
-    ensure!(!addresses.is_empty(), "中继域名没有可用地址");
+    let mut candidate_urls = config.relay_urls()?;
+    for extra in learned_relays.iter() {
+        if !candidate_urls.contains(extra) && candidate_urls.len() < 16 {
+            candidate_urls.push(extra.clone());
+        }
+    }
+    let probed = probe_relay_candidates(&candidate_urls, &cancel).await;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(2 * 1024 * 1024))
         .max_frame_size(Some(2 * 1024 * 1024));
-    let may_negotiate = relay_token.is_none()
-        && (url.scheme() == "wss"
-            || url.host_str().is_some_and(|h| {
-                h == "localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-            }));
-    let mut attempted_admission = false;
-    let mut ws = loop {
-        let mut request = url.as_str().into_client_request()?;
-        if let Some(token) = &relay_token {
-            request
-                .headers_mut()
-                .insert("Authorization", format!("Bearer {token}").parse()?);
-        }
-        let connect = connect_async_with_config(request, Some(ws_config), true);
-        let result = tokio::select! { _ = cancel.cancelled() => return Ok(()), result=tokio::time::timeout(Duration::from_secs(12),connect) => result.context("中继连接超时")? };
-        match result {
-            Ok((socket, _)) => break socket,
-            Err(tokio_tungstenite::tungstenite::Error::Http(response))
-                if may_negotiate && !attempted_admission && response.status().as_u16() == 401 =>
-            {
-                let ticket = response
-                    .headers()
-                    .get("X-D2D-Admission")
-                    .and_then(|value| value.to_str().ok())
-                    .filter(|value| {
-                        value.len() <= 256
-                            && value.starts_with("v1.")
-                            && value
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'.')
-                    })
-                    .context("中继未开放自动准入，请联系服务器管理员")?;
-                relay_token = Some(ticket.to_owned());
-                attempted_admission = true;
+    let mut last_conn_err: Option<anyhow::Error> = None;
+    let mut connected_bundle = None;
+    for (raw_url, probed_rtt) in &probed {
+        let mut url = raw_url.clone();
+        let mut relay_token = url.fragment().map(str::to_owned);
+        url.set_fragment(None);
+        let display_url = url.to_string();
+        let query = url
+            .query_pairs()
+            .filter(|(k, _)| k != "network" && k != "node")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect::<Vec<_>>();
+        url.set_query(None);
+        url.query_pairs_mut()
+            .extend_pairs(query)
+            .append_pair("network", &key.id)
+            .append_pair("node", &identity.id.to_string());
+        let Some(host) = url.host_str().map(str::to_owned) else {
+            continue;
+        };
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addresses = match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+            Ok(Err(e)) => {
+                last_conn_err = Some(e.into());
+                continue;
             }
-            Err(tokio_tungstenite::tungstenite::Error::Http(response))
-                if response.status().as_u16() == 429 =>
-            {
-                bail!("连接请求过于频繁，请稍后重试");
+            Err(_) => {
+                last_conn_err = Some(anyhow::anyhow!("中继域名解析超时"));
+                continue;
             }
-            Err(error) => return Err(error.into()),
+        };
+        if addresses.is_empty() {
+            last_conn_err = Some(anyhow::anyhow!("中继域名没有可用地址"));
+            continue;
         }
+        let may_negotiate = relay_token.is_none()
+            && (url.scheme() == "wss"
+                || url.host_str().is_some_and(|h| {
+                    h == "localhost" || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                }));
+        let mut attempted_admission = false;
+        let attempt_ws = loop {
+            let mut request = url.as_str().into_client_request()?;
+            if let Some(token) = &relay_token {
+                request
+                    .headers_mut()
+                    .insert("Authorization", format!("Bearer {token}").parse()?);
+            }
+            let connect = connect_async_with_config(request, Some(ws_config), true);
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                result = tokio::time::timeout(Duration::from_secs(10), connect) => result,
+            };
+            let result = match result {
+                Ok(r) => r,
+                Err(_) => break Err(anyhow::anyhow!("中继连接超时")),
+            };
+            match result {
+                Ok((socket, _)) => break Ok((socket, relay_token)),
+                Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                    if may_negotiate && !attempted_admission && response.status().as_u16() == 401 =>
+                {
+                    let Some(ticket) = response
+                        .headers()
+                        .get("X-D2D-Admission")
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|value| {
+                            value.len() <= 256
+                                && value.starts_with("v1.")
+                                && value
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+                        })
+                    else {
+                        break Err(anyhow::anyhow!("中继未开放自动准入，请联系服务器管理员"));
+                    };
+                    relay_token = Some(ticket.to_owned());
+                    attempted_admission = true;
+                }
+                Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                    if response.status().as_u16() == 429 =>
+                {
+                    break Err(anyhow::anyhow!("连接请求过于频繁，请稍后重试"));
+                }
+                Err(error) => break Err(error.into()),
+            }
+        };
+        match attempt_ws {
+            Ok((socket, tok)) => {
+                connected_bundle =
+                    Some((socket, tok, url, display_url, host, port, addresses, *probed_rtt));
+                break;
+            }
+            Err(e) => {
+                last_conn_err = Some(e);
+            }
+        }
+    }
+    let Some((mut ws, relay_token, url, active_relay_url, host, port, addresses, active_rtt)) =
+        connected_bundle
+    else {
+        return Err(last_conn_err.unwrap_or_else(|| anyhow::anyhow!("无法连接任何可用中继")));
     };
     let connected_ip = match ws.get_ref() {
         MaybeTlsStream::Plain(s) => Some(s.peer_addr()?.ip()),
@@ -781,6 +937,7 @@ async fn run_session(
     };
     let hello = Control::Hello {
         version: VERSION,
+        client_version: env!("CARGO_PKG_VERSION").into(),
         network_id: key.id.clone(),
         node_id: identity.id,
         public_key: B64.encode(identity.public),
@@ -796,28 +953,90 @@ async fn run_session(
         .await?
         .context("中继关闭连接")??;
     let welcome: Control = serde_json::from_str(welcome.to_text()?)?;
-    let (lease, initial_peers, udp_port, quic_port, quic_fingerprint, token, welcome_observed) =
-        match welcome {
-            Control::Welcome {
-                lease,
-                peers,
-                udp_port,
-                quic_port,
-                quic_fingerprint,
-                session_token,
-                observed_addr,
-            } => (
-                lease,
-                peers,
-                udp_port,
-                quic_port,
-                quic_fingerprint,
-                B64.decode(session_token)?,
-                observed_addr,
-            ),
-            Control::Error { message } => bail!("{message}"),
-            _ => bail!("中继返回了无效的欢迎消息"),
-        };
+    let (
+        lease,
+        initial_peers,
+        udp_port,
+        quic_port,
+        quic_fingerprint,
+        token,
+        welcome_observed,
+        welcome_relay_version,
+        welcome_cluster_relays,
+    ) = match welcome {
+        Control::Welcome {
+            lease,
+            peers,
+            udp_port,
+            quic_port,
+            quic_fingerprint,
+            session_token,
+            observed_addr,
+            relay_version,
+            cluster_relays,
+        } => (
+            lease,
+            peers,
+            udp_port,
+            quic_port,
+            quic_fingerprint,
+            B64.decode(session_token)?,
+            observed_addr,
+            relay_version,
+            cluster_relays,
+        ),
+        Control::Error { message } => bail!("{message}"),
+        _ => bail!("中继返回了无效的欢迎消息"),
+    };
+    for cr in &welcome_cluster_relays {
+        if let Ok(parsed) = NodeConfig::normalize_relay_str(cr) {
+            if !learned_relays.contains(&parsed) && learned_relays.len() < 16 {
+                learned_relays.push(parsed.clone());
+            }
+            if !candidate_urls.contains(&parsed) && candidate_urls.len() < 16 {
+                candidate_urls.push(parsed);
+            }
+        }
+    }
+    let effective_relay_version = if welcome_relay_version.is_empty() {
+        "0.1.x".to_string()
+    } else {
+        welcome_relay_version
+    };
+    let mut relay_statuses: Vec<RelayStatusSnapshot> = probed
+        .iter()
+        .map(|(u, rtt)| {
+            let mut clean = u.clone();
+            clean.set_fragment(None);
+            let u_str = clean.to_string();
+            let is_active = u_str == active_relay_url;
+            RelayStatusSnapshot {
+                url: u_str,
+                version: if is_active {
+                    effective_relay_version.clone()
+                } else {
+                    String::new()
+                },
+                rtt_ms: if is_active { active_rtt.or(*rtt) } else { *rtt },
+                active: is_active,
+                healthy: is_active || rtt.is_some(),
+            }
+        })
+        .collect();
+    for cr_url in &candidate_urls {
+        let mut clean = cr_url.clone();
+        clean.set_fragment(None);
+        let u_str = clean.to_string();
+        if !relay_statuses.iter().any(|r| r.url == u_str) {
+            relay_statuses.push(RelayStatusSnapshot {
+                url: u_str,
+                version: String::new(),
+                rtt_ms: None,
+                active: false,
+                healthy: true,
+            });
+        }
+    }
     ensure!(
         token.len() == 32
             && lease.node == identity.id
@@ -902,6 +1121,10 @@ async fn run_session(
             secondary_udp.push(sock);
         }
     }
+    let ipv6_net = config.ip.effective_ipv6_net(&key.id);
+    let local_ipv6 = config.ip.overlay_ipv6_for(&key.id, lease.address);
+    let local_mac = identity.id.virtual_mac();
+    let is_tap_advert = config.dev_mode == TunnelMode::Tap && !cfg!(target_os = "android");
     let mut advert = PeerAdvert {
         id: identity.id,
         public_key: B64.encode(identity.public),
@@ -913,7 +1136,12 @@ async fn run_session(
         }
         .into(),
         platform: std::env::consts::OS.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
         ip: lease.address,
+        ipv6: local_ipv6,
+        mac: Some(frame::format_mac(local_mac)),
+        tap_mode: is_tap_advert,
+        exit_node: config.advertise_exit_node,
         revision: unix_seconds() * 1000,
         udp: local
             .iter()
@@ -971,6 +1199,10 @@ async fn run_session(
         status.send_modify(|s| {
             s.state = "vpn_permission_required".into();
             s.local_ip = Some(lease.address.to_string());
+            s.local_ipv6 = local_ipv6.map(|ip| ip.to_string());
+            s.relay_version = effective_relay_version.clone();
+            s.active_relay = active_relay_url.clone();
+            s.relays = relay_statuses.clone();
             s.message = "请允许系统创建 VPN 连接".into();
         });
         let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
@@ -985,10 +1217,21 @@ async fn run_session(
             }
         }
     }
+    let ipv6_dev_cfg = local_ipv6.zip(ipv6_net.map(|n| n.prefix_len()));
     let tun = if config.no_tun {
         None
     } else {
-        Some(device::open(config, lease.address, event_tx.clone(), cancel.clone()).await?)
+        Some(
+            device::open(
+                config,
+                lease.address,
+                ipv6_dev_cfg,
+                local_mac,
+                event_tx.clone(),
+                cancel.clone(),
+            )
+            .await?,
+        )
     };
     #[cfg(test)]
     {
@@ -1019,7 +1262,19 @@ async fn run_session(
         .await?;
     status.send_modify(|s| {
         s.state = "online".into();
+        s.client_version = env!("CARGO_PKG_VERSION").into();
+        s.relay_version = effective_relay_version.clone();
+        s.active_relay = active_relay_url.clone();
+        s.relays = relay_statuses.clone();
         s.local_ip = Some(lease.address.to_string());
+        s.local_ipv6 = local_ipv6.map(|ip| ip.to_string());
+        s.local_mac = Some(frame::format_mac(local_mac));
+        s.dev_mode = if tun.as_ref().is_some_and(|d| d.is_tap) || (tun.is_none() && is_tap_advert) {
+            "tap".into()
+        } else {
+            "tun".into()
+        };
+        s.advertise_exit_node = config.advertise_exit_node;
         s.tun_active = tun.is_some();
         s.interface_name = tun.as_ref().map(|d| d.name.clone());
         s.encrypted = true;
@@ -1056,6 +1311,14 @@ async fn run_session(
             cancel.clone(),
         );
     }
+    let (exit_tx, exit_rx) = mpsc::channel(QUEUE_DEPTH);
+    let exit_nat_instance = config.advertise_exit_node.then(|| {
+        exit_nat::ExitNat::new(
+            exit_tx,
+            config.allow_loopback_candidates,
+            cancel.clone(),
+        )
+    });
     let mut engine = Engine {
         identity,
         key,
@@ -1101,6 +1364,15 @@ async fn run_session(
         profile_revision: 1,
         nat_report: nat::NatReport::default(),
         punch_slots: Arc::new(Semaphore::new(punch::SOCKETS_TOTAL)),
+        relay_version: effective_relay_version,
+        active_relay_url,
+        relay_statuses,
+        ipv6_net,
+        local_mac,
+        mac_table: HashMap::new(),
+        exit_nat: exit_nat_instance,
+        exit_rx,
+        last_relay_register: None,
         log,
         uploaded_seq: 0,
         export_pending: None,
@@ -1356,6 +1628,19 @@ impl Engine<'_> {
         loop {
             tokio::select! {
                 _=self.cancel.cancelled()=>return Ok(()),
+                Some((peer_id, pkt))=self.exit_rx.recv()=>{
+                    let mut data = Vec::with_capacity(pkt.len() + 1);
+                    data.push(frame::IP_PACKET);
+                    data.extend_from_slice(&pkt);
+                    let _ = self.send_payload(peer_id, &data, None).await;
+                    for _ in 1..16 {
+                        let Ok((peer_id, pkt)) = self.exit_rx.try_recv() else { break; };
+                        let mut data = Vec::with_capacity(pkt.len() + 1);
+                        data.push(frame::IP_PACKET);
+                        data.extend_from_slice(&pkt);
+                        let _ = self.send_payload(peer_id, &data, None).await;
+                    }
+                },
                 command=self.commands.recv()=>{
                     let Some(command)=command else {return Ok(());};
                     self.handle_command(command).await;
@@ -1398,8 +1683,13 @@ impl Engine<'_> {
                 let result = self.outgoing_ip(&packet).await;
                 let _ = answer.send(result);
             }
+            Command::EthernetFrame { frame, answer } => {
+                let result = self.outgoing_ethernet(&frame).await;
+                let _ = answer.send(result);
+            }
             Command::ForcePath(path, answer) => {
                 self.config.transport = path;
+                self.last_relay_register = None;
                 for peer in self.peers.values_mut() {
                     peer.scheduler.selected = None;
                     peer.scheduler.locked = false;
@@ -1613,7 +1903,8 @@ impl Engine<'_> {
                     peer.scheduler.selected = None;
                     peer.scheduler.locked = false;
                     peer.agreement.failed();
-                    peer.last_tcp_punch = Instant::now() - Duration::from_secs(10);
+                    peer.last_profile_sent = Instant::now() - Duration::from_secs(10);
+                    peer.last_tcp_punch = Instant::now() - Duration::from_secs(20);
                     peer.restart_discovery();
                 }
                 self.snapshot();
@@ -1846,7 +2137,13 @@ impl Engine<'_> {
                 self.profile_revision += 1;
             }
             NetworkEvent::TunPacket(packet) => {
-                if self.outgoing_ip(&packet).await.is_err() {
+                let is_tap = self.tun.as_ref().is_some_and(|t| t.is_tap);
+                let res = if is_tap {
+                    self.outgoing_ethernet(&packet).await
+                } else {
+                    self.outgoing_ip(&packet).await
+                };
+                if res.is_err() {
                     self.dropped += 1;
                 }
             }
@@ -1900,12 +2197,19 @@ impl Engine<'_> {
                 }
                 let now = self.now_ms();
                 for p in self.peers.values_mut() {
-                    if let Some(m) = p
-                        .scheduler
-                        .metrics
-                        .get_mut(&PathKey::new(PathKind::RelayTcp, "relay"))
-                    {
-                        m.confirm(now);
+                    let keep_relay_tcp = !p.agreement.has_direct_primary()
+                        && p.scheduler
+                            .selected
+                            .as_ref()
+                            .is_none_or(|k| k.kind == PathKind::RelayTcp);
+                    if keep_relay_tcp {
+                        if let Some(m) = p
+                            .scheduler
+                            .metrics
+                            .get_mut(&PathKey::new(PathKind::RelayTcp, "relay"))
+                        {
+                            m.confirm(now);
+                        }
                     }
                 }
                 Ok(())
@@ -2122,6 +2426,7 @@ impl Engine<'_> {
                     last_plan_rx: before,
                     last_tcp_punch: before,
                     tcp_punch_round: 0,
+                    tcp_punch_rx_round: 0,
                     dead_tcp_targets: HashMap::new(),
                     witness_sent: HashSet::new(),
                     forward_tokens: 32.0 * 1024.0 * 1024.0,
@@ -2136,8 +2441,16 @@ impl Engine<'_> {
                 },
             );
         }
+        if let Some(nat) = &self.exit_nat {
+            for id in self.peers.keys() {
+                if !seen.contains(id) {
+                    nat.remove_peer(*id);
+                }
+            }
+        }
         self.peers.retain(|id, _| seen.contains(id));
         self.probes.retain(|(id, _), _| seen.contains(id));
+        self.mac_table.retain(|_, (id, _)| seen.contains(id));
         Ok(())
     }
     async fn transmit(&mut self, route: &Route, packet: Vec<u8>) -> Result<()> {
@@ -2290,7 +2603,7 @@ impl Engine<'_> {
             if payload.len() <= max {
                 packets[0] = Some(session.encrypt(payload)?);
             } else {
-                ensure!(payload.len() <= 1281, "fragmented packet too large");
+                ensure!(payload.len() <= MAX_REASSEMBLED, "fragmented packet too large");
                 let chunk = max - 13;
                 let count = payload.len().div_ceil(chunk);
                 ensure!(count <= 8, "too many fragments");
@@ -2379,10 +2692,12 @@ impl Engine<'_> {
                 break;
             }
         }
-        if payload
-            .first()
-            .is_some_and(|k| matches!(*k, frame::IP_PACKET | frame::APP_DATA))
-        {
+        if payload.first().is_some_and(|k| {
+            matches!(
+                *k,
+                frame::IP_PACKET | frame::ETHERNET_FRAME | frame::APP_DATA
+            )
+        }) {
             self.tx_bytes += (payload.len() - 1) as u64;
             if let Some(p) = self.peers.get_mut(&id) {
                 p.tx_bytes += (payload.len() - 1) as u64;
@@ -2585,12 +2900,18 @@ impl Engine<'_> {
                                 if !keepalive {
                                     p.discovery_probes_ok += 1;
                                 }
-                                let freeze_rtt = keepalive || p.agreement.has_direct_primary();
-                                let metric = p.scheduler.metrics.entry(actual).or_default();
-                                if freeze_rtt {
-                                    metric.confirm(now);
-                                } else {
-                                    metric.success(sent.elapsed().as_secs_f64() * 1000.0, now);
+                                let is_standby_server_relay = p.scheduler.selected.is_some()
+                                    && actual.kind.is_relay()
+                                    && actual.kind != PathKind::PeerRelay
+                                    && p.scheduler.selected.as_ref() != Some(&actual);
+                                if !is_standby_server_relay {
+                                    let freeze_rtt = keepalive || p.agreement.has_direct_primary();
+                                    let metric = p.scheduler.metrics.entry(actual).or_default();
+                                    if freeze_rtt {
+                                        metric.confirm(now);
+                                    } else {
+                                        metric.success(sent.elapsed().as_secs_f64() * 1000.0, now);
+                                    }
                                 }
                             }
                         }
@@ -2783,11 +3104,16 @@ impl Engine<'_> {
                             .as_deref()
                             .is_none_or(|t| t == "tcp");
                         let p = self.peers.get_mut(&h.source).unwrap();
+                        let is_reply_to_our_sync = self.identity.id < h.source
+                            && sync.round == p.tcp_punch_round
+                            && p.tcp_punch_rx_round != sync.round;
                         if allows_tcp
                             && !p.agreement.has_direct_primary()
-                            && p.last_tcp_punch.elapsed() >= Duration::from_secs(6)
+                            && (is_reply_to_our_sync
+                                || p.last_tcp_punch.elapsed() >= Duration::from_secs(6))
                         {
                             p.last_tcp_punch = Instant::now();
+                            p.tcp_punch_rx_round = sync.round;
                             self.trace(
                                 "tcp_punch_sync_rx",
                                 serde_json::json!({
@@ -3010,35 +3336,131 @@ impl Engine<'_> {
                         self.transmit(&direct_out, outer).await?;
                     }
                     frame::IP_PACKET => {
-                        let (source, destination) = frame::inspect_ipv4(&payload[1..])?;
-                        ensure!(
-                            source == self.peers[&h.source].advert.ip,
-                            "peer attempted source-IP spoofing"
-                        );
-                        ensure!(
-                            destination == self.advert.ip
-                                || destination.is_multicast()
-                                || destination == self.config.ip.cidr.broadcast()
-                                || destination.is_broadcast(),
-                            "wrong overlay destination"
-                        );
-                        // Reuse the authenticated allocation rather than allocating
-                        // another Vec at the TUN seam for every packet.
-                        payload.remove(0);
-                        let length = payload.len();
-                        if let Some(tun) = &self.tun {
-                            tun.writer
-                                .try_send(payload)
-                                .map_err(|_| anyhow::anyhow!("TUN receive queue full"))?;
-                        } else {
-                            self.app_tx
-                                .try_send(AppPacket {
-                                    source: h.source,
-                                    payload,
-                                })
-                                .map_err(|_| anyhow::anyhow!("in-memory TUN queue full"))?;
+                        let info = frame::inspect_ip(&payload[1..])?;
+                        let peer_ip4 = self.peers[&h.source].advert.ip;
+                        let peer_ip6 = self.peers[&h.source].advert.ipv6;
+                        let is_selected_exit = self.selected_exit_peer() == Some(h.source);
+                        match info {
+                            IpPacketInfo::V4 { src, dst } => {
+                                let dst_is_local = dst == self.advert.ip
+                                    || dst.is_multicast()
+                                    || dst == self.config.ip.cidr.broadcast()
+                                    || dst.is_broadcast();
+                                if src == peer_ip4 && dst_is_local {
+                                    payload.remove(0);
+                                    let length = payload.len();
+                                    self.deliver_local_l3(h.source, 0x0800, payload)?;
+                                    self.account_received(h.source, length);
+                                } else if src == peer_ip4
+                                    && !self.config.ip.cidr.contains(&dst)
+                                    && self.exit_nat.is_some()
+                                {
+                                    let length = payload.len() - 1;
+                                    let nat = self.exit_nat.as_ref().unwrap().clone();
+                                    nat.handle_packet(h.source, &payload[1..]).await?;
+                                    self.account_received(h.source, length);
+                                } else if is_selected_exit
+                                    && dst == self.advert.ip
+                                    && !self.config.ip.cidr.contains(&src)
+                                {
+                                    payload.remove(0);
+                                    let length = payload.len();
+                                    self.deliver_local_l3(h.source, 0x0800, payload)?;
+                                    self.account_received(h.source, length);
+                                } else {
+                                    bail!("unauthorized or misrouted IPv4 overlay packet");
+                                }
+                            }
+                            IpPacketInfo::V6 { src, dst } => {
+                                let my_v6 = self.advert.ipv6;
+                                let dst_is_local =
+                                    my_v6.is_some_and(|ip| dst == ip) || dst.is_multicast();
+                                let dst_in_overlay = self
+                                    .ipv6_net
+                                    .is_some_and(|n| n.contains(&dst))
+                                    || dst.is_multicast();
+                                if peer_ip6.is_some_and(|ip| src == ip) && dst_is_local {
+                                    payload.remove(0);
+                                    let length = payload.len();
+                                    self.deliver_local_l3(h.source, 0x86dd, payload)?;
+                                    self.account_received(h.source, length);
+                                } else if peer_ip6.is_some_and(|ip| src == ip)
+                                    && !dst_in_overlay
+                                    && self.exit_nat.is_some()
+                                {
+                                    let length = payload.len() - 1;
+                                    let nat = self.exit_nat.as_ref().unwrap().clone();
+                                    nat.handle_packet(h.source, &payload[1..]).await?;
+                                    self.account_received(h.source, length);
+                                } else if is_selected_exit
+                                    && my_v6.is_some_and(|ip| dst == ip)
+                                    && !self.ipv6_net.is_some_and(|n| n.contains(&src))
+                                {
+                                    payload.remove(0);
+                                    let length = payload.len();
+                                    self.deliver_local_l3(h.source, 0x86dd, payload)?;
+                                    self.account_received(h.source, length);
+                                } else {
+                                    bail!("unauthorized or misrouted IPv6 overlay packet");
+                                }
+                            }
                         }
-                        self.account_received(h.source, length);
+                    }
+                    frame::ETHERNET_FRAME => {
+                        let (_dst_mac, src_mac, ethertype, l3) =
+                            frame::inspect_ethernet(&payload[1..])?;
+                        if self.mac_table.len() >= 1024 && !self.mac_table.contains_key(&src_mac) {
+                            if let Some(oldest) = self
+                                .mac_table
+                                .iter()
+                                .min_by_key(|(_, (_, t))| *t)
+                                .map(|(k, _)| *k)
+                            {
+                                self.mac_table.remove(&oldest);
+                            }
+                        }
+                        self.mac_table.insert(src_mac, (h.source, Instant::now()));
+                        let is_local_tap = self.tun.as_ref().is_some_and(|t| t.is_tap)
+                            || (self.tun.is_none() && self.config.dev_mode == TunnelMode::Tap);
+                        if is_local_tap {
+                            if src_mac != self.local_mac {
+                                payload.remove(0);
+                                let length = payload.len();
+                                self.deliver_raw_tap_frame(h.source, payload)?;
+                                self.account_received(h.source, length);
+                            }
+                        } else if ethertype == 0x0800 || ethertype == 0x86dd {
+                            let inner = l3.to_vec();
+                            let info = frame::inspect_ip(&inner)?;
+                            let peer_ip4 = self.peers[&h.source].advert.ip;
+                            let peer_ip6 = self.peers[&h.source].advert.ipv6;
+                            match info {
+                                IpPacketInfo::V4 { src, dst } => {
+                                    ensure!(src == peer_ip4, "TAP-to-TUN IPv4 source spoofing");
+                                    ensure!(
+                                        dst == self.advert.ip
+                                            || dst.is_multicast()
+                                            || dst == self.config.ip.cidr.broadcast()
+                                            || dst.is_broadcast(),
+                                        "wrong IPv4 destination"
+                                    );
+                                }
+                                IpPacketInfo::V6 { src, dst } => {
+                                    ensure!(
+                                        peer_ip6.is_some_and(|ip| src == ip),
+                                        "TAP-to-TUN IPv6 source spoofing"
+                                    );
+                                    ensure!(
+                                        self.advert.ipv6.is_some_and(|ip| dst == ip)
+                                            || dst.is_multicast(),
+                                        "wrong IPv6 destination"
+                                    );
+                                }
+                            }
+                            let length = inner.len();
+                            self.deliver_local_l3(h.source, ethertype, inner)?;
+                            self.account_received(h.source, length);
+                        }
                     }
                     frame::APP_DATA => {
                         self.app_tx
@@ -3055,6 +3477,51 @@ impl Engine<'_> {
             _ => bail!("unknown frame type"),
         }
         Ok(())
+    }
+    fn deliver_raw_tap_frame(&self, source: NodeId, frame: Vec<u8>) -> Result<()> {
+        if let Some(tun) = &self.tun {
+            tun.writer
+                .try_send(frame)
+                .map_err(|_| anyhow::anyhow!("TAP receive queue full"))
+        } else {
+            self.app_tx
+                .try_send(AppPacket {
+                    source,
+                    payload: frame,
+                })
+                .map_err(|_| anyhow::anyhow!("in-memory TAP queue full"))
+        }
+    }
+    fn deliver_local_l3(&self, source: NodeId, ethertype: u16, packet: Vec<u8>) -> Result<()> {
+        let is_local_tap = self.tun.as_ref().is_some_and(|t| t.is_tap)
+            || (self.tun.is_none() && self.config.dev_mode == TunnelMode::Tap);
+        let out = if is_local_tap {
+            let src_mac = self
+                .peers
+                .get(&source)
+                .map(Peer::peer_mac)
+                .unwrap_or_else(|| source.virtual_mac());
+            let mut eth = Vec::with_capacity(14 + packet.len());
+            eth.extend_from_slice(&self.local_mac);
+            eth.extend_from_slice(&src_mac);
+            eth.extend_from_slice(&ethertype.to_be_bytes());
+            eth.extend_from_slice(&packet);
+            eth
+        } else {
+            packet
+        };
+        if let Some(tun) = &self.tun {
+            tun.writer
+                .try_send(out)
+                .map_err(|_| anyhow::anyhow!("TUN/TAP receive queue full"))
+        } else {
+            self.app_tx
+                .try_send(AppPacket {
+                    source,
+                    payload: out,
+                })
+                .map_err(|_| anyhow::anyhow!("in-memory TUN/TAP queue full"))
+        }
     }
     fn account_received(&mut self, id: NodeId, bytes: usize) {
         self.rx_bytes += bytes as u64;
@@ -3074,7 +3541,7 @@ impl Engine<'_> {
         let index = payload[11] as usize;
         let count = payload[12];
         ensure!(
-            total <= 1281 && total > 0 && (2..=8).contains(&count) && index < count as usize,
+            total <= MAX_REASSEMBLED && total > 0 && (2..=8).contains(&count) && index < count as usize,
             "invalid fragment geometry"
         );
         let key = (peer, session, message);
@@ -3121,37 +3588,296 @@ impl Engine<'_> {
             Ok(None)
         }
     }
+    fn selected_exit_peer(&self) -> Option<NodeId> {
+        let target = self
+            .config
+            .exit_node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if target.eq_ignore_ascii_case("none") || target.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        let now = self.now_ms();
+        let relay_ok = self.relay_available();
+        if target.eq_ignore_ascii_case("auto") {
+            return self
+                .peers
+                .iter()
+                .filter(|(_, p)| {
+                    p.advert.exit_node && p.session.as_ref().is_some_and(|s| !s.expired())
+                })
+                .min_by(|(id_a, pa), (id_b, pb)| {
+                    let rtt_a = pa
+                        .data_route(now, self.config.transport.as_deref(), relay_ok)
+                        .and_then(|r| pa.scheduler.metrics.get(&r.key()))
+                        .filter(|m| m.samples > 0)
+                        .map(|m| m.srtt)
+                        .unwrap_or(5000.0);
+                    let rtt_b = pb
+                        .data_route(now, self.config.transport.as_deref(), relay_ok)
+                        .and_then(|r| pb.scheduler.metrics.get(&r.key()))
+                        .filter(|m| m.samples > 0)
+                        .map(|m| m.srtt)
+                        .unwrap_or(5000.0);
+                    rtt_a.total_cmp(&rtt_b).then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| *id);
+        }
+        self.peers
+            .iter()
+            .find(|(id, p)| {
+                p.advert.exit_node
+                    && p.session.as_ref().is_some_and(|s| !s.expired())
+                    && (id.to_string().eq_ignore_ascii_case(target)
+                        || p.advert.name.eq_ignore_ascii_case(target)
+                        || p.advert.ip.to_string() == target
+                        || p.advert
+                            .ipv6
+                            .is_some_and(|v6| v6.to_string().eq_ignore_ascii_case(target)))
+            })
+            .map(|(id, _)| *id)
+    }
     async fn outgoing_ip(&mut self, packet: &[u8]) -> Result<()> {
-        let (source, destination) = frame::inspect_ipv4(packet)?;
-        ensure!(
-            source == self.advert.ip,
-            "source IP does not match local lease"
-        );
-        let broadcast = destination.is_multicast()
-            || destination.is_broadcast()
-            || destination == self.config.ip.cidr.broadcast();
+        let info = frame::inspect_ip(packet)?;
         let mut payload = Vec::with_capacity(packet.len() + 1);
         payload.push(frame::IP_PACKET);
         payload.extend_from_slice(packet);
-        if !broadcast {
-            let id = self
+        match info {
+            IpPacketInfo::V4 { src, dst } => {
+                ensure!(
+                    src == self.advert.ip,
+                    "source IP does not match local lease"
+                );
+                let broadcast = dst.is_multicast()
+                    || dst.is_broadcast()
+                    || dst == self.config.ip.cidr.broadcast();
+                if !broadcast {
+                    if self.config.ip.cidr.contains(&dst) {
+                        let id = self
+                            .peers
+                            .iter()
+                            .find(|(_, p)| p.session.is_some() && p.advert.ip == dst)
+                            .map(|(id, _)| *id)
+                            .context("overlay destination unavailable")?;
+                        return self.send_payload(id, &payload, None).await;
+                    }
+                    let exit_id = self
+                        .selected_exit_peer()
+                        .context("external destination requires an active exit node")?;
+                    return self.send_payload(exit_id, &payload, None).await;
+                }
+                let peers: Vec<_> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.session.is_some())
+                    .map(|(id, _)| *id)
+                    .collect();
+                ensure!(!peers.is_empty(), "overlay destination unavailable");
+                for id in peers {
+                    self.send_payload(id, &payload, None).await?;
+                }
+                Ok(())
+            }
+            IpPacketInfo::V6 { src, dst } => {
+                if src.is_unspecified() || (src.segments()[0] & 0xffc0) == 0xfe80 {
+                    return Ok(());
+                }
+                let my_v6 = self.advert.ipv6.context("local IPv6 overlay disabled")?;
+                ensure!(
+                    src == my_v6,
+                    "source IPv6 does not match local overlay address"
+                );
+                if dst.is_multicast() {
+                    let peers: Vec<_> = self
+                        .peers
+                        .iter()
+                        .filter(|(_, p)| p.session.is_some() && p.advert.ipv6.is_some())
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in peers {
+                        let _ = self.send_payload(id, &payload, None).await;
+                    }
+                    return Ok(());
+                }
+                if self.ipv6_net.is_some_and(|n| n.contains(&dst)) {
+                    let id = self
+                        .peers
+                        .iter()
+                        .find(|(_, p)| p.session.is_some() && p.advert.ipv6 == Some(dst))
+                        .map(|(id, _)| *id)
+                        .context("IPv6 overlay destination unavailable")?;
+                    return self.send_payload(id, &payload, None).await;
+                }
+                let exit_id = self
+                    .selected_exit_peer()
+                    .context("external IPv6 destination requires an active exit node")?;
+                self.send_payload(exit_id, &payload, None).await
+            }
+        }
+    }
+    async fn outgoing_ethernet(&mut self, eth: &[u8]) -> Result<()> {
+        let (dst_mac, src_mac, ethertype, l3) = frame::inspect_ethernet(eth)?;
+        // Proxy ARP for L3 TUN peers so TAP <-> TUN (e.g. Android) works seamlessly.
+        if ethertype == 0x0806
+            && l3.len() >= 28
+            && l3[0..6] == [0x00, 0x01, 0x08, 0x00, 6, 4]
+            && l3[6..8] == [0x00, 0x01]
+        {
+            let tpa = std::net::Ipv4Addr::new(l3[24], l3[25], l3[26], l3[27]);
+            if let Some((peer_id, target_mac)) = self
                 .peers
                 .iter()
-                .find(|(_, p)| p.session.is_some() && p.advert.ip == destination)
-                .map(|(id, _)| *id)
-                .context("overlay destination unavailable")?;
-            return self.send_payload(id, &payload, None).await;
+                .find(|(_, p)| p.session.is_some() && !p.advert.tap_mode && p.advert.ip == tpa)
+                .map(|(id, p)| (*id, p.peer_mac()))
+            {
+                let mut reply = Vec::with_capacity(42);
+                reply.extend_from_slice(&l3[8..14]);
+                reply.extend_from_slice(&target_mac);
+                reply.extend_from_slice(&0x0806u16.to_be_bytes());
+                reply.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x02]);
+                reply.extend_from_slice(&target_mac);
+                reply.extend_from_slice(&tpa.octets());
+                reply.extend_from_slice(&l3[8..18]);
+                self.deliver_raw_tap_frame(peer_id, reply)?;
+                return Ok(());
+            }
         }
-        let peers: Vec<_> = self
+        // Proxy ICMPv6 Neighbor Solicitation (type 135 -> 136) for L3 TUN peers.
+        if ethertype == 0x86dd
+            && l3.len() >= 64
+            && (l3[0] >> 4) == 6
+            && l3[6] == 58
+            && l3[40] == 135
+            && l3[41] == 0
+        {
+            let req_src = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&l3[8..24]).unwrap());
+            let target_v6 = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&l3[48..64]).unwrap());
+            if let Some((peer_id, target_mac)) = self
+                .peers
+                .iter()
+                .find(|(_, p)| {
+                    p.session.is_some()
+                        && !p.advert.tap_mode
+                        && p.advert.ipv6 == Some(target_v6)
+                })
+                .map(|(id, p)| (*id, p.peer_mac()))
+            {
+                let (dst_v6, flags) = if req_src.is_unspecified() {
+                    (std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 0x20u8)
+                } else {
+                    (req_src, 0x60u8)
+                };
+                let mut icmp = vec![136u8, 0, 0, 0, flags, 0, 0, 0];
+                icmp.extend_from_slice(&target_v6.octets());
+                icmp.extend_from_slice(&[2, 1]);
+                icmp.extend_from_slice(&target_mac);
+                let mut sum = 0u32;
+                for chunk in target_v6
+                    .octets()
+                    .chunks_exact(2)
+                    .chain(dst_v6.octets().chunks_exact(2))
+                {
+                    sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+                }
+                sum += 32u32 + 58u32;
+                for chunk in icmp.chunks_exact(2) {
+                    sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+                }
+                while (sum >> 16) != 0 {
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                let csum = !(sum as u16);
+                icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+                let mut reply = Vec::with_capacity(86);
+                reply.extend_from_slice(&src_mac);
+                reply.extend_from_slice(&target_mac);
+                reply.extend_from_slice(&0x86ddu16.to_be_bytes());
+                reply.extend_from_slice(&[0x60, 0, 0, 0]);
+                reply.extend_from_slice(&32u16.to_be_bytes());
+                reply.extend_from_slice(&[58, 255]);
+                reply.extend_from_slice(&target_v6.octets());
+                reply.extend_from_slice(&dst_v6.octets());
+                reply.extend_from_slice(&icmp);
+                self.deliver_raw_tap_frame(peer_id, reply)?;
+                return Ok(());
+            }
+        }
+        let is_group_mac = (dst_mac[0] & 0x01) != 0;
+        if !is_group_mac {
+            let target_peer = self
+                .mac_table
+                .get(&dst_mac)
+                .map(|(id, _)| *id)
+                .filter(|id| self.peers.get(id).is_some_and(|p| p.session.is_some()))
+                .or_else(|| {
+                    self.peers
+                        .iter()
+                        .find(|(_, p)| p.session.is_some() && p.peer_mac() == dst_mac)
+                        .map(|(id, _)| *id)
+                });
+            if let Some(peer_id) = target_peer {
+                let peer_is_tap = self.peers[&peer_id].advert.tap_mode;
+                let external_via_exit = (ethertype == 0x0800 || ethertype == 0x86dd)
+                    && self.selected_exit_peer() == Some(peer_id)
+                    && match frame::inspect_ip(l3) {
+                        Ok(IpPacketInfo::V4 { dst, .. }) => !self.config.ip.cidr.contains(&dst),
+                        Ok(IpPacketInfo::V6 { dst, .. }) => {
+                            !self.ipv6_net.is_some_and(|n| n.contains(&dst)) && !dst.is_multicast()
+                        }
+                        Err(_) => false,
+                    };
+                if peer_is_tap && !external_via_exit {
+                    let mut payload = Vec::with_capacity(eth.len() + 1);
+                    payload.push(frame::ETHERNET_FRAME);
+                    payload.extend_from_slice(eth);
+                    return self.send_payload(peer_id, &payload, None).await;
+                } else if ethertype == 0x0800 || ethertype == 0x86dd {
+                    let mut payload = Vec::with_capacity(l3.len() + 1);
+                    payload.push(frame::IP_PACKET);
+                    payload.extend_from_slice(l3);
+                    return self.send_payload(peer_id, &payload, None).await;
+                }
+                bail!("unsupported L2 frame for L3-only peer");
+            }
+        }
+        // Broadcast / multicast / unknown unicast: flood to TAP peers, and deliver L3 multicast/broadcast to TUN peers.
+        let tap_peers: Vec<NodeId> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.session.is_some() && (broadcast || p.advert.ip == destination))
+            .filter(|(_, p)| p.session.is_some() && p.advert.tap_mode)
             .map(|(id, _)| *id)
             .collect();
-        ensure!(!peers.is_empty(), "overlay destination unavailable");
-        for id in peers {
-            self.send_payload(id, &payload, None).await?;
+        let mut sent_any = false;
+        if !tap_peers.is_empty() {
+            let mut eth_payload = Vec::with_capacity(eth.len() + 1);
+            eth_payload.push(frame::ETHERNET_FRAME);
+            eth_payload.extend_from_slice(eth);
+            for id in tap_peers {
+                if self.send_payload(id, &eth_payload, None).await.is_ok() {
+                    sent_any = true;
+                }
+            }
         }
+        if is_group_mac && (ethertype == 0x0800 || ethertype == 0x86dd) && frame::inspect_ip(l3).is_ok() {
+            let tun_peers: Vec<NodeId> = self
+                .peers
+                .iter()
+                .filter(|(_, p)| p.session.is_some() && !p.advert.tap_mode)
+                .map(|(id, _)| *id)
+                .collect();
+            if !tun_peers.is_empty() {
+                let mut l3_payload = Vec::with_capacity(l3.len() + 1);
+                l3_payload.push(frame::IP_PACKET);
+                l3_payload.extend_from_slice(l3);
+                for id in tun_peers {
+                    if self.send_payload(id, &l3_payload, None).await.is_ok() {
+                        sent_any = true;
+                    }
+                }
+            }
+        }
+        ensure!(sent_any, "no eligible L2/L3 overlay peers available");
         Ok(())
     }
     fn primary_healthy(&self, id: NodeId) -> bool {
@@ -3180,6 +3906,7 @@ impl Engine<'_> {
         if p.discovery_done {
             p.restart_discovery();
         }
+        self.last_relay_register = None;
     }
     async fn selection_message(
         &mut self,
@@ -3325,8 +4052,14 @@ impl Engine<'_> {
                     );
                     let kind = path.kind;
                     p.scheduler.pin(path, now);
+                    p.scheduler.metrics.retain(|k, _| {
+                        k.kind.is_direct()
+                            || k.kind == PathKind::PeerRelay
+                            || p.scheduler.selected.as_ref() == Some(k)
+                    });
                     p.agreement.commit_with_kind(revision, Some(kind));
                     if kind.is_direct() {
+                        p.discovery_done = true;
                         Self::trim_punch_sockets_after_direct(p);
                     }
                 }
@@ -3350,8 +4083,14 @@ impl Engine<'_> {
                     let path = proposal.path.clone();
                     let kind = path.kind;
                     p.scheduler.pin(path, now);
+                    p.scheduler.metrics.retain(|k, _| {
+                        k.kind.is_direct()
+                            || k.kind == PathKind::PeerRelay
+                            || p.scheduler.selected.as_ref() == Some(k)
+                    });
                     p.agreement.commit_with_kind(revision, Some(kind));
                     if kind.is_direct() {
+                        p.discovery_done = true;
                         Self::trim_punch_sockets_after_direct(p);
                     }
                 }
@@ -3384,6 +4123,15 @@ impl Engine<'_> {
                     reply = Some((M::Failed { scope, revision }, Route::RelayTcp));
                 }
             }
+        }
+        if let Some(sel) = self.peers.get(&id).and_then(|p| p.scheduler.selected.clone()) {
+            self.probes.retain(|(pid, _), (pk, _, keepalive)| {
+                *pid != id
+                    || *keepalive
+                    || pk.kind.is_direct()
+                    || pk.kind == PathKind::PeerRelay
+                    || *pk == sel
+            });
         }
         if let Some((message, route)) = reply {
             let mut tx_diag = serde_json::to_value(&message)?;
@@ -3566,8 +4314,22 @@ impl Engine<'_> {
         if self.tick % 125 == 1 {
             self.control(Control::Heartbeat)?;
         }
-        if self.tick % 50 == 1 {
-            if let Some(address) = self.relay_udp {
+        let needs_relay_udp = self.config.transport.as_deref() == Some("relay_udp")
+            || self.peers.values().any(|p| {
+                (!p.discovery_done && p.scheduler.selected.is_none())
+                    || p.scheduler
+                        .selected
+                        .as_ref()
+                        .is_some_and(|k| k.kind == PathKind::RelayUdp)
+            });
+        if let Some(address) = self.relay_udp {
+            let due = self.tick == 1
+                || (needs_relay_udp
+                    && self
+                        .last_relay_register
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10)));
+            if due {
+                self.last_relay_register = Some(Instant::now());
                 let packet = crypto::relay_wrap(
                     crypto::RELAY_REGISTER,
                     self.identity.id,
@@ -3581,6 +4343,13 @@ impl Engine<'_> {
                     .send_to(&packet, transport::socket_addr_for(&self.udp, address))
                     .await;
             }
+        }
+        if self.tick % 50 == 0 {
+            if let Some(nat) = &self.exit_nat {
+                nat.cleanup_idle();
+            }
+            self.mac_table
+                .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
         }
         if self.tick % 5 == 0 {
             let _ = self.upload_debug();
@@ -3649,10 +4418,14 @@ impl Engine<'_> {
             }
         });
         for (id, path) in lost {
-            let record_failure = self
-                .peers
-                .get(&id)
-                .is_some_and(|p| p.routes.contains_key(&path) || p.scheduler.metrics.contains_key(&path));
+            let record_failure = self.peers.get(&id).is_some_and(|p| {
+                let standby_server_relay = p.scheduler.selected.is_some()
+                    && path.kind.is_relay()
+                    && path.kind != PathKind::PeerRelay
+                    && p.scheduler.selected.as_ref() != Some(&path);
+                !standby_server_relay
+                    && (p.routes.contains_key(&path) || p.scheduler.metrics.contains_key(&path))
+            });
             if record_failure {
                 let should_trace = self
                     .peers
@@ -3816,15 +4589,19 @@ impl Engine<'_> {
                 let _ = self.send_payload(id, &msg, Some(Route::RelayTcp)).await;
             }
             let peer = self.peers.get_mut(&id).unwrap();
-            // Retain ALL confirmed primary/backup routes, without new RTT scores.
-            // A backup that failed stays retained but is not endlessly reprobed.
+            // Keep alive direct/P2P paths and ONLY the actively selected relay path
+            // (never simultaneously keep alive standby TCP/UDP/QUIC relays).
             if peer.last_keepalive.elapsed() >= Duration::from_secs(discovery::KEEPALIVE_SECONDS) {
                 peer.last_keepalive = Instant::now();
+                let selected_key = peer.scheduler.selected.clone();
                 let routes: Vec<_> = peer
                     .routes
                     .iter()
                     .filter(|(k, r)| {
-                        k.kind != PathKind::RelayTcp
+                        let eligible_kind = k.kind.is_direct()
+                            || k.kind == PathKind::PeerRelay
+                            || (k.kind != PathKind::RelayTcp && selected_key.as_ref() == Some(*k));
+                        eligible_kind
                             && r.alive()
                             && peer
                                 .scheduler
@@ -4119,10 +4896,13 @@ impl Engine<'_> {
                 }
                 _ => true,
             });
-            if bg_escalating {
+            if bg_escalating || peer.scheduler.selected.is_some() {
+                let sel = peer.scheduler.selected.clone();
                 routes.retain(|r| {
-                    let k = r.key().kind;
-                    k.is_direct() || k == PathKind::PeerRelay
+                    let k = r.key();
+                    k.kind.is_direct()
+                        || k.kind == PathKind::PeerRelay
+                        || (!bg_escalating && sel.as_ref() == Some(&k))
                 });
             }
             let max_routes = if bg_escalating { 4 } else { fair_share };
@@ -4639,6 +5419,7 @@ impl Engine<'_> {
                     }
                 }
                 punch::PunchRole::SymmetricTarget => punch::SYMMETRIC_TARGET_PROBES_PER_TICK,
+                punch::PunchRole::DualSymmetric if discovering => punch::DUAL_SYM_PROBES_PER_TICK,
                 _ => punch::PROBES_PER_TICK,
             };
             let count = desired_per_tick.min(*global_budget);
@@ -4812,10 +5593,11 @@ impl Engine<'_> {
     fn snapshot(&mut self) {
         let now = self.now_ms();
         let relay_available = self.relay_available();
+        let selected_exit = self.selected_exit_peer();
         let mut peers = Vec::new();
         let mut direct = 0;
         let mut relayed = 0;
-        for p in self.peers.values_mut() {
+        for (&pid, p) in &mut self.peers {
             let chosen = p.data_route(now, self.config.transport.as_deref(), relay_available)
                 .map(|route| route.key());
             let metrics = chosen.as_ref().and_then(|k| p.scheduler.metrics.get(k));
@@ -4833,6 +5615,13 @@ impl Engine<'_> {
                 .iter()
                 .filter_map(|(k, m)| {
                     let active = chosen.as_ref() == Some(k);
+                    let standby_server_relay = chosen.is_some()
+                        && !active
+                        && k.kind.is_relay()
+                        && k.kind != PathKind::PeerRelay;
+                    if standby_server_relay {
+                        return None;
+                    }
                     let healthy = m.healthy(now) || (k.kind == PathKind::RelayTcp && active);
                     if !active && !healthy {
                         return None;
@@ -4892,7 +5681,7 @@ impl Engine<'_> {
                         "direct".to_string(),
                         String::new(),
                         100u8,
-                        "已建立点对点加密直连，备用连接已就绪".to_string(),
+                        "已建立点对点加密直连".to_string(),
                     )
                 } else if is_direct_chosen || has_healthy_direct {
                     (
@@ -4962,7 +5751,13 @@ impl Engine<'_> {
                 name: p.advert.name.clone(),
                 device_type: p.advert.device_type.clone(),
                 platform: p.advert.platform.clone(),
+                version: p.advert.version.clone(),
                 ip: p.advert.ip.to_string(),
+                ipv6: p.advert.ipv6.map(|v| v.to_string()),
+                mac: p.advert.mac.clone(),
+                tap_mode: p.advert.tap_mode,
+                exit_node: p.advert.exit_node,
+                using_as_exit: selected_exit == Some(pid),
                 connected,
                 transport: chosen.as_ref().map(|k| k.kind.as_str().into()),
                 endpoint: chosen.as_ref().map(|k| k.endpoint.clone()),
@@ -5003,7 +5798,22 @@ impl Engine<'_> {
         } else {
             self.nat_report.clone()
         };
+        let active_exit_str = selected_exit.and_then(|eid| {
+            self.peers
+                .get(&eid)
+                .map(|p| format!("{} ({})", p.advert.name, p.advert.ip))
+        });
+        let relay_ver = self.relay_version.clone();
+        let active_rel = self.active_relay_url.clone();
+        let rel_list = self.relay_statuses.clone();
+        let adv_exit = self.config.advertise_exit_node;
         self.status.send_modify(|s| {
+            s.client_version = env!("CARGO_PKG_VERSION").into();
+            s.relay_version = relay_ver;
+            s.active_relay = active_rel;
+            s.relays = rel_list;
+            s.advertise_exit_node = adv_exit;
+            s.active_exit_node = active_exit_str;
             s.peers = peers;
             s.tx_bytes = self.tx_bytes;
             s.rx_bytes = self.rx_bytes;

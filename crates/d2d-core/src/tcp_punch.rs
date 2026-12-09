@@ -484,9 +484,15 @@ pub fn spawn_tcp_punch(
             for &target in params.targets.iter().take(per_wave) {
                 let local_bind = if target.is_ipv6() {
                     SocketAddr::new(
-                        IpAddr::V6(params.local_v6.unwrap_or(Ipv6Addr::UNSPECIFIED)),
+                        IpAddr::V6(if target.ip().is_loopback() {
+                            Ipv6Addr::LOCALHOST
+                        } else {
+                            params.local_v6.unwrap_or(Ipv6Addr::UNSPECIFIED)
+                        }),
                         params.tcp_port,
                     )
+                } else if target.ip().is_loopback() {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), params.tcp_port)
                 } else {
                     bind_v4
                 };

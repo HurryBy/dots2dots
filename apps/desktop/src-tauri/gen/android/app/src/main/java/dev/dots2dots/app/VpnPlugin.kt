@@ -59,6 +59,10 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
                 .putExtra("address", args.getString("address"))
                 .putExtra("cidr", args.getString("cidr"))
                 .putExtra("mtu", args.optInt("mtu", 1280))
+                .putExtra("ipv6_address", args.optString("ipv6_address", ""))
+                .putExtra("ipv6_net", args.optString("ipv6_net", ""))
+                .putExtra("ipv6_prefix", args.optInt("ipv6_prefix", 0))
+                .putExtra("use_exit_node", args.optBoolean("use_exit_node", false))
                 .putStringArrayListExtra("dns", addresses)
             VpnReplies.pending[id] = invoke
             ContextCompat.startForegroundService(activity, intent)
@@ -70,7 +74,7 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun stop(invoke: Invoke) {
-        activity.stopService(Intent(activity, DotsVpnService::class.java))
-        invoke.resolve()
+        DotsVpnService.stopActive(activity, notifyRust = false)
+        invoke.resolve(JSObject().put("stopped", true))
     }
 }

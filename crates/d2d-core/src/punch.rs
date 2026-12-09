@@ -31,12 +31,13 @@ use tokio_util::sync::CancellationToken;
 /// Initial per-peer socket array size (also matches `nat_fixture::Gateway`'s 32-port budget).
 pub const SOCKETS_PER_PEER: usize = 16;
 /// Expanded per-peer socket array size for Stage 4 Dual-Symmetric Birthday Paradox.
-pub const BIRTHDAY_SOCKETS_PER_PEER: usize = 192;
+pub const BIRTHDAY_SOCKETS_PER_PEER: usize = 256;
 /// Expanded socket array size for Asymmetric Symmetric-Target mode (pinned to Cone peer's fixed Sniper port).
 pub const SYMMETRIC_TARGET_SOCKETS: usize = 256;
 /// Global auxiliary UDP socket budget across all simultaneously punching peers.
-pub const SOCKETS_TOTAL: usize = 384;
+pub const SOCKETS_TOTAL: usize = 512;
 pub const PROBES_PER_TICK: usize = 32;
+pub const DUAL_SYM_PROBES_PER_TICK: usize = 96;
 pub const SNIPER_PROBES_PER_TICK: usize = 192;
 pub const SNIPER_BG_PROBES_PER_TICK: usize = 48;
 pub const SYMMETRIC_TARGET_PROBES_PER_TICK: usize = 24;

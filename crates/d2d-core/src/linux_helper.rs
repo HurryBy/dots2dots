@@ -1,9 +1,10 @@
-//! A short-lived privileged helper passes only a configured TUN descriptor.
+//! A short-lived privileged helper passes only a configured TUN/TAP descriptor.
 //! The webview and networking engine retain the user's ordinary privileges.
 use anyhow::{Context, Result, ensure};
 use d2d_protocol::{
-    MTU,
+    Ipv6Net, MTU,
     config::{IpConfig, IpMode},
+    frame::parse_mac,
 };
 use nix::sys::socket::{self, ControlMessage, ControlMessageOwned, MsgFlags, sockopt};
 use std::{
@@ -17,7 +18,15 @@ use std::{
     time::Duration,
 };
 
-pub fn serve(socket_path: &Path, address: Ipv4Addr, cidr: &str) -> Result<()> {
+pub fn serve(
+    socket_path: &Path,
+    address: Ipv4Addr,
+    cidr: &str,
+    ipv6: Option<&str>,
+    tap: bool,
+    mac: Option<&str>,
+    bridge: Option<&str>,
+) -> Result<()> {
     ensure!(nix::unistd::geteuid().is_root(), "TUN helper requires root");
     let ip = IpConfig {
         mode: IpMode::Static,
@@ -40,12 +49,38 @@ pub fn serve(socket_path: &Path, address: Ipv4Addr, cidr: &str) -> Result<()> {
     let stream = UnixStream::connect(socket_path)?;
     let credentials = socket::getsockopt(&stream, sockopt::PeerCredentials)?;
     ensure!(credentials.uid() == caller, "helper peer UID mismatch");
-    let name = format!("d2d{}", address.octets()[3]);
-    let device = tun_rs::DeviceBuilder::new()
-        .name(name)
+    let name = format!("{}{}", if tap { "d2dtap" } else { "d2d" }, address.octets()[3]);
+    let mut builder = tun_rs::DeviceBuilder::new()
+        .name(name.clone())
         .mtu(MTU)
-        .ipv4(address, ip.cidr.prefix_len(), None)
-        .build_sync()?;
+        .ipv4(address, ip.cidr.prefix_len(), None);
+    if let Some(v6_str) = ipv6 {
+        let v6_net: Ipv6Net = v6_str.parse()?;
+        builder = builder.ipv6(v6_net.addr(), v6_net.prefix_len());
+    }
+    if tap {
+        builder = builder.layer(tun_rs::Layer::L2);
+        if let Some(mac_str) = mac {
+            builder = builder.mac_addr(parse_mac(mac_str)?);
+        }
+    }
+    let device = builder.build_sync()?;
+    if tap {
+        if let Some(br) = bridge.map(str::trim).filter(|b| !b.is_empty()) {
+            ensure!(
+                br.len() <= 32
+                    && br
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+                "invalid bridge interface name"
+            );
+            let status = std::process::Command::new("ip")
+                .args(["link", "set", "dev", &name, "master", br])
+                .status()
+                .context("failed to invoke ip link set master")?;
+            ensure!(status.success(), "无法将 TAP 接口挂载到网桥 {br}");
+        }
+    }
     let descriptors = [device.as_raw_fd()];
     let data = [IoSlice::new(b"D2DF")];
     let sent = socket::sendmsg::<()>(
@@ -59,7 +94,14 @@ pub fn serve(socket_path: &Path, address: Ipv4Addr, cidr: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn open(address: Ipv4Addr, cidr: String) -> Result<tun_rs::AsyncDevice> {
+pub async fn open(
+    address: Ipv4Addr,
+    cidr: String,
+    ipv6: Option<(std::net::Ipv6Addr, u8)>,
+    tap: bool,
+    mac: [u8; 6],
+    bridge: Option<String>,
+) -> Result<tun_rs::AsyncDevice> {
     let temp = tempfile::Builder::new().prefix("dots2dots-").tempdir()?;
     let socket_path = temp.path().join("tun.sock");
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
@@ -72,15 +114,27 @@ pub async fn open(address: Ipv4Addr, cidr: String) -> Result<tun_rs::AsyncDevice
         helper.is_file(),
         "找不到同目录的 d2d 权限助手；请安装完整 Linux 包"
     );
-    let mut child = tokio::process::Command::new("pkexec")
-        .arg(&helper)
+    let mut cmd = tokio::process::Command::new("pkexec");
+    cmd.arg(&helper)
         .arg("tun-fd")
         .arg("--socket")
         .arg(&socket_path)
         .arg("--address")
         .arg(address.to_string())
         .arg("--cidr")
-        .arg(&cidr)
+        .arg(&cidr);
+    if let Some((v6_addr, v6_prefix)) = ipv6 {
+        cmd.arg("--ipv6").arg(format!("{v6_addr}/{v6_prefix}"));
+    }
+    if tap {
+        cmd.arg("--tap")
+            .arg("--mac")
+            .arg(d2d_protocol::frame::format_mac(mac));
+        if let Some(br) = bridge.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("--bridge").arg(br);
+        }
+    }
+    let mut child = cmd
         .kill_on_drop(true)
         .stderr(std::process::Stdio::piped())
         .spawn()

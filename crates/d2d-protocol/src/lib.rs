@@ -10,9 +10,12 @@ pub mod path;
 pub mod replay;
 pub mod stun;
 
-pub use ipnet::Ipv4Net;
+pub use ipnet::{Ipv4Net, Ipv6Net};
+pub use url::Url;
 pub const VERSION: u8 = 1;
 pub const MTU: u16 = 1280;
+pub const ETHERNET_MTU: usize = 1518;
+pub const MAX_REASSEMBLED: usize = 1600;
 pub const MAX_FRAME: usize = 2048;
 pub const MAX_PEERS: usize = 128;
 pub const MAX_CANDIDATES: usize = 24;

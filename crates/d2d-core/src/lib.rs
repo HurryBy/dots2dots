@@ -2,6 +2,7 @@ pub mod benchmark;
 pub mod device;
 mod diagnostics;
 mod discovery;
+pub mod exit_nat;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 pub mod linux_helper;
 pub mod nat;

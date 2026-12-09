@@ -1,7 +1,7 @@
 use d2d_core::{
     NodeHandle,
     protocol::{
-        config::{IpConfig, NodeConfig},
+        config::{IpConfig, NodeConfig, TunnelMode},
         control::NodeSnapshot,
     },
     start_node,
@@ -17,11 +17,34 @@ struct ConnectionState {
 #[derive(Deserialize)]
 struct ConnectRequest {
     relay: String,
+    #[serde(default)]
+    relays: Vec<String>,
     network: String,
     password: String,
     ip: IpConfig,
     #[serde(default)]
     node_name: String,
+    #[serde(default)]
+    dev_mode: TunnelMode,
+    #[serde(default)]
+    bridge_interface: Option<String>,
+    #[serde(default)]
+    advertise_exit_node: bool,
+    #[serde(default)]
+    exit_node: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+async fn stop_android_vpn(app: &tauri::AppHandle) {
+    if let Some(plugin) = app.try_state::<AndroidVpn>() {
+        if let Err(error) = plugin
+            .0
+            .run_mobile_plugin_async::<serde_json::Value>("stop", serde_json::json!({}))
+            .await
+        {
+            tracing::warn!(%error, "failed to invoke Android VPN stop");
+        }
+    }
 }
 
 #[tauri::command]
@@ -72,10 +95,19 @@ async fn connect_network(
     };
     let c = NodeConfig {
         relay: config.relay,
+        relays: config.relays,
         network: config.network,
         password: config.password,
         ip: config.ip,
         node_name: name,
+        dev_mode: if cfg!(target_os = "android") {
+            TunnelMode::Tun
+        } else {
+            config.dev_mode
+        },
+        bridge_interface: config.bridge_interface.filter(|s| !s.trim().is_empty()),
+        advertise_exit_node: config.advertise_exit_node,
+        exit_node: config.exit_node.filter(|s| !s.trim().is_empty()),
         identity_path: Some(data.join("identity.key").to_string_lossy().into_owned()),
         ..Default::default()
     };
@@ -86,8 +118,14 @@ async fn connect_network(
     tauri::async_runtime::spawn(async move {
         while status.changed().await.is_ok() {
             let snapshot = status.borrow().clone();
+            #[cfg(target_os = "android")]
+            if matches!(snapshot.state.as_str(), "disconnected" | "rejected") {
+                stop_android_vpn(&app).await;
+            }
             let _ = app.emit("network-status", snapshot);
         }
+        #[cfg(target_os = "android")]
+        stop_android_vpn(&app).await;
     });
     *slot = Some(node);
     Ok(())
@@ -102,12 +140,7 @@ async fn disconnect_network(
         node.stop().await;
     }
     #[cfg(target_os = "android")]
-    if let Some(plugin) = app.try_state::<AndroidVpn>() {
-        let _ = plugin
-            .0
-            .run_mobile_plugin_async::<serde_json::Value>("stop", ())
-            .await;
-    }
+    stop_android_vpn(&app).await;
     let _ = app.emit("network-status", NodeSnapshot::default());
     Ok(())
 }
@@ -193,6 +226,8 @@ async fn prepare_vpn(
     state: State<'_, ConnectionState>,
     address: String,
     ip: IpConfig,
+    ipv6: Option<String>,
+    use_exit_node: Option<bool>,
 ) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -200,18 +235,58 @@ async fn prepare_vpn(
         struct VpnResult {
             fd: i32,
         }
+        let (ipv6_addr, ipv6_net, ipv6_prefix) = if let Some(v6) = ipv6
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+        {
+            let net = ip
+                .ipv6_cidr
+                .unwrap_or_else(|| {
+                    let seg = v6.segments();
+                    d2d_core::protocol::Ipv6Net::new(
+                        std::net::Ipv6Addr::new(seg[0], seg[1], seg[2], seg[3], 0, 0, 0, 0),
+                        64,
+                    )
+                    .unwrap()
+                });
+            (v6.to_string(), net.network().to_string(), net.prefix_len())
+        } else {
+            (String::new(), String::new(), 0u8)
+        };
         let plugin = app.state::<AndroidVpn>();
-        let result:VpnResult=plugin.0.run_mobile_plugin_async("prepare",serde_json::json!({"address":address,"cidr":ip.cidr.to_string(),"dns":ip.dns,"mtu":d2d_core::protocol::MTU})).await.map_err(|e|e.to_string())?;
-        let lock = state.node.lock().await;
-        let node = lock.as_ref().ok_or("网络已断开")?;
-        node.supply_android_fd(result.fd)
+        let result: VpnResult = plugin
+            .0
+            .run_mobile_plugin_async(
+                "prepare",
+                serde_json::json!({
+                    "address": address,
+                    "cidr": ip.cidr.to_string(),
+                    "dns": ip.dns,
+                    "mtu": d2d_core::protocol::MTU,
+                    "ipv6_address": ipv6_addr,
+                    "ipv6_net": ipv6_net,
+                    "ipv6_prefix": ipv6_prefix,
+                    "use_exit_node": use_exit_node.unwrap_or(false),
+                }),
+            )
             .await
             .map_err(|e| e.to_string())?;
+        let lock = state.node.lock().await;
+        let Some(node) = lock.as_ref() else {
+            drop(lock);
+            stop_android_vpn(&app).await;
+            return Err("网络已断开".into());
+        };
+        if let Err(e) = node.supply_android_fd(result.fd).await {
+            drop(lock);
+            stop_android_vpn(&app).await;
+            return Err(e.to_string());
+        }
         Ok(())
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, state, address, ip);
+        let _ = (app, state, address, ip, ipv6, use_exit_node);
         Err("仅 Android 需要 VPN 系统授权".into())
     }
 }

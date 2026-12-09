@@ -78,6 +78,20 @@ impl LeasePool {
             lease.expires_at = now + policy.lease_seconds as u64;
         }
     }
+    /// Records an active lease allocated on a peer relay in a multi-relay cluster so DHCP pools do not collide.
+    pub fn reserve_remote(&mut self, node: NodeId, address: Ipv4Addr, expires_at: u64) {
+        if self.leases.len() < crate::MAX_PEERS * 8 {
+            self.leases.insert(
+                node,
+                Lease {
+                    node,
+                    address,
+                    expires_at,
+                    is_static: false,
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]

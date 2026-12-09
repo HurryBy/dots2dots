@@ -2,6 +2,7 @@
 /.reference/
 /.tools/
 /dist/
+/model/
 **/node_modules/
 **/.wrangler/
 **/dist/

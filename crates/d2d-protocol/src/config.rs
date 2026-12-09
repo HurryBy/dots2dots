@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use sha2::{Digest, Sha256};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use url::Url;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -9,6 +10,14 @@ use url::Url;
 pub enum IpMode {
     Dhcp,
     Static,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelMode {
+    #[default]
+    Tun,
+    Tap,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,6 +30,11 @@ pub struct IpConfig {
     pub pool_end: Option<Ipv4Addr>,
     pub lease_seconds: u32,
     pub dns: Vec<Ipv4Addr>,
+    pub enable_ipv6: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_cidr: Option<Ipv6Net>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_address: Option<Ipv6Addr>,
 }
 
 impl Default for IpConfig {
@@ -33,6 +47,9 @@ impl Default for IpConfig {
             pool_end: None,
             lease_seconds: 3600,
             dns: vec![],
+            enable_ipv6: true,
+            ipv6_cidr: None,
+            ipv6_address: None,
         }
     }
 }
@@ -70,6 +87,27 @@ impl IpConfig {
         {
             bail!("最多填写 3 个有效的 DNS IPv4 地址");
         }
+        if let Some(v6) = self.ipv6_cidr {
+            if !(48..=112).contains(&v6.prefix_len()) {
+                bail!("IPv6 覆盖网段前缀必须在 /48 到 /112 之间");
+            }
+            if v6.addr() != v6.network() {
+                bail!("IPv6 CIDR 必须填写网络前缀地址，例如 fd77:d2d0::/64");
+            }
+            if (v6.network().octets()[0] & 0xfe) != 0xfc {
+                bail!("IPv6 覆盖网段必须使用 ULA 私有地址 (fc00::/7)");
+            }
+        }
+        if let Some(addr6) = self.ipv6_address {
+            if (addr6.octets()[0] & 0xfe) != 0xfc || addr6.is_unspecified() || addr6.is_multicast() {
+                bail!("静态 IPv6 地址必须使用有效的 ULA 私有地址 (fc00::/7)");
+            }
+            if let Some(v6) = self.ipv6_cidr {
+                if !v6.contains(&addr6) || addr6 == v6.network() {
+                    bail!("静态 IPv6 地址必须位于 IPv6 覆盖网段内");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -87,6 +125,43 @@ impl IpConfig {
             && self.pool() == other.pool()
             && self.lease_seconds == other.lease_seconds
             && self.dns == other.dns
+            && match (self.ipv6_cidr, other.ipv6_cidr) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
+    /// Deterministically derives an RFC 4193 ULA /64 prefix for `network_id` unless explicitly overridden.
+    pub fn effective_ipv6_net(&self, network_id: &str) -> Option<Ipv6Net> {
+        if !self.enable_ipv6 {
+            return None;
+        }
+        if let Some(net) = self.ipv6_cidr {
+            return Some(net);
+        }
+        let digest = Sha256::digest(format!("D2D/1-ipv6:{network_id}").as_bytes());
+        let prefix = Ipv6Addr::from([
+            0xfd, digest[0], digest[1], digest[2], digest[3], digest[4], 0x00, 0x01, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ]);
+        Ipv6Net::new(prefix, 64).ok()
+    }
+
+    /// Derives a deterministic, collision-free overlay IPv6 address paired with the node's IPv4 lease.
+    pub fn overlay_ipv6_for(&self, network_id: &str, ipv4: Ipv4Addr) -> Option<Ipv6Addr> {
+        if !self.enable_ipv6 {
+            return None;
+        }
+        if self.mode == IpMode::Static {
+            if let Some(addr6) = self.ipv6_address {
+                return Some(addr6);
+            }
+        }
+        let net = self.effective_ipv6_net(network_id)?;
+        let host_offset = u32::from(ipv4)
+            .saturating_sub(u32::from(self.cidr.network()))
+            .max(1) as u128;
+        Some(Ipv6Addr::from(u128::from(net.network()) | host_offset))
     }
 }
 
@@ -95,11 +170,21 @@ impl IpConfig {
 #[serde(default)]
 pub struct NodeConfig {
     pub relay: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
     pub network: String,
     pub password: String,
     pub node_name: String,
     pub ip: IpConfig,
     pub no_tun: bool,
+    #[serde(default)]
+    pub dev_mode: TunnelMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_interface: Option<String>,
+    #[serde(default)]
+    pub advertise_exit_node: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node: Option<String>,
     /// Harness-only override; the normal client always uses adaptive selection.
     pub transport: Option<String>,
     pub allow_loopback_candidates: bool,
@@ -113,11 +198,16 @@ impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             relay: "ws://127.0.0.1:29800/connect".into(),
+            relays: vec![],
             network: String::new(),
             password: String::new(),
             node_name: "我的设备".into(),
             ip: IpConfig::default(),
             no_tun: false,
+            dev_mode: TunnelMode::Tun,
+            bridge_interface: None,
+            advertise_exit_node: false,
+            exit_node: None,
             transport: None,
             allow_loopback_candidates: false,
             identity_path: None,
@@ -127,8 +217,11 @@ impl Default for NodeConfig {
 }
 
 impl NodeConfig {
-    pub fn relay_url(&self) -> Result<Url> {
-        let raw = self.relay.trim();
+    pub fn normalize_relay_str(raw: &str) -> Result<Url> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            bail!("中继地址不能为空");
+        }
         let raw = if raw.contains("://") {
             raw.to_owned()
         } else {
@@ -138,15 +231,12 @@ impl NodeConfig {
                 .unwrap_or(raw);
             let is_non_tls_ip = if let Some(rest) = authority.strip_prefix('[') {
                 if let Some((v6, after)) = rest.split_once(']') {
-                    v6.parse::<std::net::Ipv6Addr>().is_ok()
-                        && after != ":443"
-                        && !after.is_empty()
+                    v6.parse::<Ipv6Addr>().is_ok() && after != ":443" && !after.is_empty()
                 } else {
                     false
                 }
             } else if let Some((h, port_str)) = authority.rsplit_once(':') {
-                h.parse::<Ipv4Addr>().is_ok()
-                    && port_str.parse::<u16>().is_ok_and(|p| p != 443)
+                h.parse::<Ipv4Addr>().is_ok() && port_str.parse::<u16>().is_ok_and(|p| p != 443)
             } else {
                 authority.parse::<Ipv4Addr>().is_ok()
             };
@@ -176,8 +266,40 @@ impl NodeConfig {
         Ok(url)
     }
 
+    pub fn relay_urls(&self) -> Result<Vec<Url>> {
+        let mut out = Vec::new();
+        for item in self
+            .relay
+            .split(|c: char| matches!(c, ',' | ';' | '\n' | '\r') || c.is_whitespace())
+            .chain(self.relays.iter().map(String::as_str))
+        {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let url = Self::normalize_relay_str(trimmed)?;
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+        if out.is_empty() {
+            bail!("至少需要填写一个有效的中继地址");
+        }
+        if out.len() > 16 {
+            bail!("集群中继数量最多支持 16 个");
+        }
+        Ok(out)
+    }
+
+    pub fn relay_url(&self) -> Result<Url> {
+        self.relay_urls()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("至少需要填写一个有效的中继地址"))
+    }
+
     pub fn validate(&self) -> Result<()> {
-        self.relay_url()?;
+        self.relay_urls()?;
         if self.network.trim().is_empty() || self.network.len() > 128 {
             bail!("虚拟网络名须为 1–128 字节");
         }
@@ -189,6 +311,23 @@ impl NodeConfig {
             || self.node_name.chars().any(char::is_control)
         {
             bail!("设备名称须为 1–96 字节");
+        }
+        if let Some(br) = &self.bridge_interface {
+            let br = br.trim();
+            if !br.is_empty()
+                && (br.len() > 32
+                    || !br
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            {
+                bail!("网桥接口名称须为 1–32 个字母、数字或 -_. 字符");
+            }
+        }
+        if let Some(exit) = &self.exit_node {
+            let exit = exit.trim();
+            if !exit.is_empty() && (exit.len() > 96 || exit.chars().any(char::is_control)) {
+                bail!("互联网出口节点标识须为 1–96 字节有效字符");
+            }
         }
         if let Some(t) = &self.transport {
             if ![
@@ -230,22 +369,29 @@ mod tests {
         assert!(c.validate().is_err());
     }
     #[test]
-    fn normalizes_relay() {
+    fn normalizes_relay_and_cluster_list() {
         let c = NodeConfig {
-            relay: "https://relay.example.org".into(),
+            relay: "https://relay.example.org, 117.72.222.251:6969".into(),
+            relays: vec!["wss://relay.example.org/connect".into()],
             ..Default::default()
         };
-        assert_eq!(
-            c.relay_url().unwrap().as_str(),
-            "wss://relay.example.org/connect"
-        );
-        let ip_relay = NodeConfig {
-            relay: "117.72.222.251:6969".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            ip_relay.relay_url().unwrap().as_str(),
-            "ws://117.72.222.251:6969/connect"
-        );
+        let urls = c.relay_urls().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].as_str(), "wss://relay.example.org/connect");
+        assert_eq!(urls[1].as_str(), "ws://117.72.222.251:6969/connect");
+    }
+    #[test]
+    fn derives_deterministic_ula_ipv6_addresses() {
+        let c = IpConfig::default();
+        let net = c.effective_ipv6_net("net-alpha").unwrap();
+        assert_eq!(net.prefix_len(), 64);
+        let ip_a = c
+            .overlay_ipv6_for("net-alpha", "10.77.0.2".parse().unwrap())
+            .unwrap();
+        let ip_b = c
+            .overlay_ipv6_for("net-alpha", "10.77.0.3".parse().unwrap())
+            .unwrap();
+        assert!(net.contains(&ip_a) && net.contains(&ip_b));
+        assert_ne!(ip_a, ip_b);
     }
 }
