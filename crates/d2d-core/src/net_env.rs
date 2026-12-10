@@ -51,6 +51,8 @@ pub struct LocalNetEnv {
     pub physical_v4: Vec<Ipv4Addr>,
     pub lan_subnets: Vec<Ipv4Net>,
     pub gateways: Vec<Ipv4Addr>,
+    pub primary_if_v4: Option<u32>,
+    pub primary_if_name: Option<String>,
 }
 
 /// Returns true for RFC 2544 / Clash / Sing-box Fake-IP (`198.18.0.0/15`).
@@ -174,7 +176,7 @@ fn os_default_gateways() -> Vec<Ipv4Addr> {
 }
 
 #[cfg(windows)]
-fn os_default_gateways() -> Vec<Ipv4Addr> {
+fn windows_default_routes_v4() -> Vec<(u32, Ipv4Addr, u32)> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct MibIpForwardRow {
@@ -225,18 +227,23 @@ fn os_default_gateways() -> Vec<Ipv4Addr> {
             count.min(max_rows),
         )
     };
-    let mut candidates: Vec<(u32, Ipv4Addr)> = Vec::new();
+    let mut candidates: Vec<(u32, Ipv4Addr, u32)> = Vec::new();
     for row in rows {
         if row.dw_forward_dest == 0 && row.dw_forward_mask == 0 {
             let gw = Ipv4Addr::from(row.dw_forward_next_hop.to_ne_bytes());
             if !gw.is_unspecified() && !gw.is_loopback() && !is_fake_ip(IpAddr::V4(gw)) {
-                candidates.push((row.dw_forward_metric1, gw));
+                candidates.push((row.dw_forward_metric1, gw, row.dw_forward_if_index));
             }
         }
     }
-    candidates.sort_by_key(|&(metric, _)| metric);
+    candidates.sort_by_key(|&(metric, _, _)| metric);
+    candidates
+}
+
+#[cfg(windows)]
+fn os_default_gateways() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
-    for (_, gw) in candidates {
+    for (_, gw, _) in windows_default_routes_v4() {
         if !out.contains(&gw) && out.len() < 6 {
             out.push(gw);
         }
@@ -247,6 +254,85 @@ fn os_default_gateways() -> Vec<Ipv4Addr> {
 #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 fn os_default_gateways() -> Vec<Ipv4Addr> {
     Vec::new()
+}
+
+/// Resolves the OS network interface index owning `ip` (used for kernel-level
+/// `IP_UNICAST_IF` / `IP_BOUND_IF` physical NIC routing that bypasses proxy TUN routes).
+#[cfg(windows)]
+pub fn ipv4_if_index(ip: Ipv4Addr) -> Option<u32> {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        dw_addr: u32,
+        dw_index: u32,
+        dw_mask: u32,
+        dw_bcast_addr: u32,
+        dw_reasm_size: u32,
+        unused1: u16,
+        w_type: u16,
+    }
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetIpAddrTable(p_ip_addr_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+    }
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut size: u32 = 0;
+    let first = unsafe { GetIpAddrTable(core::ptr::null_mut(), &raw mut size, 0) };
+    if first != ERROR_INSUFFICIENT_BUFFER || size < 4 || size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let word_len = (size as usize + 3) / 4;
+    let mut aligned = vec![0u32; word_len];
+    let mut actual = (word_len * 4) as u32;
+    let status =
+        unsafe { GetIpAddrTable(aligned.as_mut_ptr().cast::<u8>(), &raw mut actual, 0) };
+    if status != 0 || (actual as usize) < 4 {
+        return None;
+    }
+    let count = aligned[0] as usize;
+    let row_bytes = core::mem::size_of::<MibIpAddrRow>();
+    let max_rows = (aligned.len() * 4).saturating_sub(4) / row_bytes;
+    let rows = unsafe {
+        core::slice::from_raw_parts(
+            aligned.as_ptr().add(1).cast::<MibIpAddrRow>(),
+            count.min(max_rows),
+        )
+    };
+    for row in rows {
+        let addr = Ipv4Addr::from(row.dw_addr.to_ne_bytes());
+        if addr == ip && row.dw_index != 0 {
+            return Some(row.dw_index);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+pub fn ipv4_if_index(ip: Ipv4Addr) -> Option<u32> {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    for iface in interfaces {
+        if iface.ip() == IpAddr::V4(ip) && !iface.name.contains('\0') {
+            let mut c_name = Vec::with_capacity(iface.name.len() + 1);
+            c_name.extend_from_slice(iface.name.as_bytes());
+            c_name.push(0);
+            let idx = unsafe { libc::if_nametoindex(c_name.as_ptr().cast()) };
+            if idx != 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn ipv4_if_index(_ip: Ipv4Addr) -> Option<u32> {
+    None
 }
 
 /// Generates RFC-compliant gateway candidates for `/16..=/30` IPv4 subnets:
@@ -266,9 +352,20 @@ pub fn subnet_gateway_candidates(local_v4: Ipv4Addr, net: Ipv4Net) -> Vec<Ipv4Ad
     out
 }
 
+#[cfg(any(not(windows), test))]
+fn unix_egress_rank(
+    ip: Ipv4Addr,
+    subnet: Option<Ipv4Net>,
+    active: Option<Ipv4Addr>,
+    default_gateways: &[Ipv4Addr],
+) -> (bool, usize) {
+    let gateway_rank = subnet.and_then(|net| default_gateways.iter().position(|gw| net.contains(gw)));
+    (Some(ip) != active, gateway_rank.unwrap_or(usize::MAX))
+}
+
 /// Enumerates clean local endpoints, putting active outbound global IPv6 and
-/// physical IPv4 addresses first so multi-NIC / Docker / proxy-TUN machines
-/// never truncate real egress routes.
+/// physical default-gateway IPv4 addresses first so multi-NIC / Docker / proxy-TUN
+/// machines (`FlClash`, `Mihomo`, `Sing-box`, `EasyTier`, `WSL`) never hijack real egress routes.
 pub fn discover_local_endpoints(overlay: Ipv4Net, allow_loopback: bool) -> LocalNetEnv {
     let mut env = LocalNetEnv {
         gateways: os_default_gateways(),
@@ -276,27 +373,17 @@ pub fn discover_local_endpoints(overlay: Ipv4Net, allow_loopback: bool) -> Local
     };
     let active_v4 = probe_outbound_v4();
     let active_v6 = probe_outbound_v6();
+    #[cfg(not(windows))]
+    let default_gateway_count = env.gateways.len();
 
-    let mut v6_list = Vec::new();
-    let mut v4_phys = Vec::new();
+    let mut v6_phys = Vec::new();
+    let mut phys_v4_entries: Vec<(Ipv4Addr, String, Option<Ipv4Net>, Option<u32>)> = Vec::new();
     let mut v4_fallback = Vec::new();
-
-    if let Some(v6) = active_v6 {
-        v6_list.push(v6);
-    }
-    if let Some(v4) = active_v4 {
-        if !overlay.contains(&v4) {
-            v4_phys.push(v4);
-        }
-    }
 
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
         for iface in interfaces {
             let ip = iface.ip();
-            if ip.is_unspecified() || ip.is_multicast() || is_fake_ip(ip) {
-                continue;
-            }
-            if ip.is_loopback() {
+            if ip.is_unspecified() || ip.is_multicast() || is_fake_ip(ip) || ip.is_loopback() {
                 continue;
             }
             let virtual_if = is_virtual_adapter(&iface.name);
@@ -312,35 +399,76 @@ pub fn discover_local_endpoints(overlay: Ipv4Net, allow_loopback: bool) -> Local
                         }
                         continue;
                     }
-                    if !v4_phys.contains(&v4) {
-                        v4_phys.push(v4);
-                    }
                     let prefix = u32::from(v4_if.netmask).leading_ones() as u8;
-                    if (16..=30).contains(&prefix) {
-                        if let Ok(net) = Ipv4Net::new(v4, prefix).map(|n| n.trunc()) {
-                            if !env.lan_subnets.contains(&net) && env.lan_subnets.len() < 12 {
-                                env.lan_subnets.push(net);
-                            }
-                            for candidate in subnet_gateway_candidates(v4, net) {
-                                if !env.gateways.contains(&candidate) {
-                                    env.gateways.push(candidate);
-                                }
+                    let subnet = (16..=30)
+                        .contains(&prefix)
+                        .then(|| Ipv4Net::new(v4, prefix).ok().map(|n| n.trunc()))
+                        .flatten();
+                    if let Some(net) = subnet {
+                        if !env.lan_subnets.contains(&net) && env.lan_subnets.len() < 12 {
+                            env.lan_subnets.push(net);
+                        }
+                        for candidate in subnet_gateway_candidates(v4, net) {
+                            if !env.gateways.contains(&candidate) {
+                                env.gateways.push(candidate);
                             }
                         }
+                    }
+                    if !phys_v4_entries.iter().any(|(existing, _, _, _)| *existing == v4) {
+                        let if_idx = ipv4_if_index(v4);
+                        phys_v4_entries.push((v4, iface.name.clone(), subnet, if_idx));
                     }
                 }
                 if_addrs::IfAddr::V6(v6_if) => {
                     let v6 = v6_if.ip;
-                    if !virtual_if && usable_global_v6(v6) && !v6_list.contains(&v6) {
-                        v6_list.push(v6);
+                    if !virtual_if && usable_global_v6(v6) && !v6_phys.contains(&v6) {
+                        v6_phys.push(v6);
                     }
                 }
             }
         }
     }
 
-    if v4_phys.is_empty() {
-        v4_phys.extend(v4_fallback.into_iter().take(4));
+    // Windows can rank physical default routes by interface index. Android cellular
+    // interfaces may have a /32 and no visible gateway while a tethering interface has
+    // a /24. Gateway guesses for UPnP cannot tell which interface carries Internet traffic.
+    #[cfg(windows)]
+    let win_routes = windows_default_routes_v4();
+    phys_v4_entries.sort_by_key(|(v4, _, subnet, if_idx)| {
+        #[cfg(windows)]
+        {
+            let _ = subnet;
+            let route_rank = if_idx.and_then(|idx| win_routes.iter().position(|&(_, _, i)| i == idx));
+            (route_rank.unwrap_or(usize::MAX), Some(*v4) != active_v4)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = if_idx;
+            unix_egress_rank(*v4, *subnet, active_v4, &env.gateways[..default_gateway_count])
+        }
+    });
+
+    let mut v4_phys: Vec<Ipv4Addr> = phys_v4_entries.iter().map(|(v4, _, _, _)| *v4).collect();
+    let has_real_phys = !v4_phys.is_empty();
+    if !has_real_phys {
+        if let Some(v4) = active_v4.filter(|v4| !overlay.contains(v4)) {
+            v4_phys.push(v4);
+        }
+        for v4 in v4_fallback.into_iter().take(4) {
+            if !v4_phys.contains(&v4) {
+                v4_phys.push(v4);
+            }
+        }
+    }
+
+    let mut v6_list = Vec::new();
+    if let Some(v6) = active_v6.filter(|v6| v6_phys.is_empty() || v6_phys.contains(v6)) {
+        v6_list.push(v6);
+    }
+    for v6 in v6_phys {
+        if !v6_list.contains(&v6) {
+            v6_list.push(v6);
+        }
     }
 
     // Interleave active global IPv6 first, then physical IPv4s, then remaining global IPv6s.
@@ -360,8 +488,25 @@ pub fn discover_local_endpoints(overlay: Ipv4Net, allow_loopback: bool) -> Local
     if allow_loopback && !env.local_ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)) {
         env.local_ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
+    if !allow_loopback && has_real_phys {
+        if let Some((_, name, _, if_idx)) = phys_v4_entries.first() {
+            env.primary_if_v4 = *if_idx;
+            env.primary_if_name = Some(name.clone());
+        }
+    }
     env.physical_v4 = v4_phys;
     env
+}
+
+/// Returns the primary physical IPv4 address for standalone probes/diagnostics.
+pub fn default_physical_v4() -> Option<Ipv4Addr> {
+    let dummy = Ipv4Net::new(Ipv4Addr::new(100, 127, 255, 0), 24)
+        .unwrap()
+        .trunc();
+    discover_local_endpoints(dummy, false)
+        .physical_v4
+        .into_iter()
+        .next()
 }
 
 /// Disables Winsock's `SIO_UDP_CONNRESET` behavior on Windows UDP sockets so
@@ -408,12 +553,111 @@ pub fn disable_windows_udp_connreset(socket: &Socket) {
     }
 }
 
-/// Binds an IPv4 UDP socket to a specific physical NIC IPv4 (when provided)
-/// so STUN / hole-punching packets bypass virtual proxy TUN default routes.
+/// Pins an IPv4 or dual-stack (`AF_INET6` with `IPV6_V6ONLY = 0`) socket's IPv4 egress
+/// directly to the physical NIC in the OS kernel (`IP_UNICAST_IF` on Windows, `IP_BOUND_IF`
+/// on macOS, opportunistic `SO_BINDTODEVICE` on Linux).
+///
+/// On Windows, `bind("172.25.1.162:0")` alone is NOT enough when `FlClash` / `Mihomo` /
+/// `Sing-box` TUN installs `0.0.0.0/1` + `128.0.0.0/1` routes: Windows' weak-host routing
+/// still forwards packets into the virtual TUN unless `IP_UNICAST_IF` (in network byte order!)
+/// explicitly pins the physical interface index. Never applied to loopback sockets/targets.
+pub fn bind_socket_to_physical_v4(
+    socket: &Socket,
+    physical_ip: Option<Ipv4Addr>,
+    if_index_hint: Option<u32>,
+) {
+    if physical_ip.is_some_and(|ip| ip.is_loopback()) {
+        return;
+    }
+    let if_idx = if_index_hint.or_else(|| {
+        physical_ip
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            .and_then(ipv4_if_index)
+    });
+    #[cfg(windows)]
+    if let Some(idx) = if_idx.filter(|&i| i != 0) {
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const u8,
+                optlen: i32,
+            ) -> i32;
+        }
+        const IPPROTO_IP: i32 = 0;
+        const IP_UNICAST_IF: i32 = 31;
+        let net_order = idx.to_be_bytes();
+        unsafe {
+            let _ = setsockopt(
+                socket.as_raw_socket() as usize,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                net_order.as_ptr(),
+                net_order.len() as i32,
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(idx) = if_idx.filter(|&i| i != 0) {
+        use std::os::fd::AsRawFd;
+        const IP_BOUND_IF: libc::c_int = 25;
+        unsafe {
+            let _ = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                IP_BOUND_IF,
+                (&raw const idx).cast(),
+                core::mem::size_of::<u32>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = if_idx;
+        if let Some(ip) = physical_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()) {
+            if let Ok(interfaces) = if_addrs::get_if_addrs() {
+                if let Some(iface) = interfaces
+                    .into_iter()
+                    .find(|i| i.ip() == IpAddr::V4(ip) && !is_virtual_adapter(&i.name))
+                {
+                    if !iface.name.is_empty() && !iface.name.contains('\0') {
+                        use std::os::fd::AsRawFd;
+                        let mut c_name = Vec::with_capacity(iface.name.len() + 1);
+                        c_name.extend_from_slice(iface.name.as_bytes());
+                        c_name.push(0);
+                        unsafe {
+                            let _ = libc::setsockopt(
+                                socket.as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                libc::SO_BINDTODEVICE,
+                                c_name.as_ptr().cast(),
+                                c_name.len() as libc::socklen_t,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (socket, if_idx);
+    }
+}
+
+/// Binds an IPv4 UDP socket to a specific physical NIC IPv4 and pins its kernel egress
+/// interface (`IP_UNICAST_IF` / `IP_BOUND_IF`) so STUN & hole-punching packets completely
+/// bypass virtual proxy TUN (`FlClash` / `Mihomo` / `Sing-box`) default routes.
 pub fn bind_udp_v4_on(physical_ip: Option<Ipv4Addr>) -> io::Result<UdpSocket> {
-    let try_bind = |ip: Ipv4Addr| -> io::Result<UdpSocket> {
+    let try_bind = |ip: Ipv4Addr, pin_if: bool| -> io::Result<UdpSocket> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         disable_windows_udp_connreset(&socket);
+        if pin_if && !ip.is_unspecified() && !ip.is_loopback() {
+            bind_socket_to_physical_v4(&socket, Some(ip), None);
+        }
         socket.set_nonblocking(true)?;
         let _ = socket.set_recv_buffer_size(1024 * 1024);
         let _ = socket.set_send_buffer_size(1024 * 1024);
@@ -421,11 +665,43 @@ pub fn bind_udp_v4_on(physical_ip: Option<Ipv4Addr>) -> io::Result<UdpSocket> {
         UdpSocket::from_std(socket.into())
     };
     if let Some(ip) = physical_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback()) {
-        if let Ok(sock) = try_bind(ip) {
+        if let Ok(sock) = try_bind(ip, true) {
             return Ok(sock);
         }
     }
-    try_bind(Ipv4Addr::UNSPECIFIED)
+    try_bind(Ipv4Addr::UNSPECIFIED, false)
+}
+
+/// Connects an outbound TCP stream pinned directly to the physical NIC (`IP_UNICAST_IF` /
+/// `IP_BOUND_IF`), preventing local TUN proxies (`FlClash` / `Sing-box`) from intercepting
+/// P2P TCP dials, DNS fallback queries, or relay connections with 1ms fake `SYN-ACK`s.
+pub async fn connect_tcp_direct(
+    target: SocketAddr,
+    physical_v4: Option<Ipv4Addr>,
+    if_index_v4: Option<u32>,
+) -> io::Result<TcpStream> {
+    if target.ip().is_loopback()
+        || target.is_ipv6()
+        || (physical_v4.is_none() && if_index_v4.is_none())
+    {
+        return TcpStream::connect(target).await;
+    }
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    let _ = socket.set_tcp_nodelay(true);
+    socket.set_nonblocking(true)?;
+    bind_socket_to_physical_v4(&socket, physical_v4, if_index_v4);
+    let bind_ip = physical_v4
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    if socket
+        .bind(&SocketAddr::new(IpAddr::V4(bind_ip), 0).into())
+        .is_err()
+        && bind_ip != Ipv4Addr::UNSPECIFIED
+    {
+        socket.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).into())?;
+    }
+    let tcp_sock = tokio::net::TcpSocket::from_std_stream(socket.into());
+    tcp_sock.connect(target).await
 }
 
 /// Sends a single UDP datagram with a custom IPv4 TTL (used for low-TTL local-NAT
@@ -598,13 +874,18 @@ async fn query_dns_udp(
     decode_dns_response(&buf[..n], txid)
 }
 
-async fn query_dns_tcp(server: SocketAddr, host: &str, qtype: u16) -> Vec<IpAddr> {
+async fn query_dns_tcp(
+    server: SocketAddr,
+    host: &str,
+    qtype: u16,
+    physical_ip: Option<Ipv4Addr>,
+) -> Vec<IpAddr> {
     let txid: u16 = rand::thread_rng().r#gen();
     let Some(query) = encode_dns_query(txid, host, qtype) else {
         return Vec::new();
     };
     let io = async {
-        let mut stream = TcpStream::connect(server).await?;
+        let mut stream = connect_tcp_direct(server, physical_ip, None).await?;
         let _ = stream.set_nodelay(true);
         let len = (query.len() as u16).to_be_bytes();
         stream.write_all(&len).await?;
@@ -682,7 +963,7 @@ pub async fn resolve_clean(host_port: &str, physical_ip: Option<Ipv4Addr>) -> Ve
     if out.is_empty() {
         for &dns in PUBLIC_DNS_V4.iter().take(2) {
             for qtype in [1u16, 28u16] {
-                for ip in query_dns_tcp(dns, host, qtype).await {
+                for ip in query_dns_tcp(dns, host, qtype, physical_ip).await {
                     let sa = SocketAddr::new(ip, port);
                     if set.insert(sa) {
                         out.push(sa);
@@ -700,6 +981,17 @@ pub async fn resolve_clean(host_port: &str, physical_ip: Option<Ipv4Addr>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_cellular_source_precedes_tethering_subnet() {
+        let cell = Ipv4Addr::new(10, 59, 201, 157);
+        let hotspot = Ipv4Addr::new(10, 102, 214, 134);
+        let subnet = Ipv4Net::new(hotspot, 24).unwrap().trunc();
+        for gateways in [vec![], vec![Ipv4Addr::new(10, 102, 214, 1)]] {
+            assert!(unix_egress_rank(cell, None, Some(cell), &gateways)
+                < unix_egress_rank(hotspot, Some(subnet), Some(cell), &gateways));
+        }
+    }
 
     #[test]
     fn fake_ip_and_virtual_adapters_are_filtered() {
@@ -785,6 +1077,25 @@ mod tests {
             assert!(!gw.is_unspecified());
             assert!(!gw.is_loopback());
             assert!(!is_fake_ip(IpAddr::V4(gw)));
+        }
+
+        let overlay = Ipv4Net::new("100.127.255.0".parse().unwrap(), 24)
+            .unwrap()
+            .trunc();
+        let lo_env = discover_local_endpoints(overlay, true);
+        assert!(
+            lo_env.primary_if_v4.is_none(),
+            "loopback test mode must never pin IP_UNICAST_IF"
+        );
+        let prod_env = discover_local_endpoints(overlay, false);
+        for &ip in &prod_env.physical_v4 {
+            assert!(!is_fake_ip(IpAddr::V4(ip)));
+            assert!(!ip.is_loopback());
+        }
+        if let Some(&first_v4) = prod_env.physical_v4.first() {
+            if let Some(idx) = ipv4_if_index(first_v4) {
+                assert!(idx > 0);
+            }
         }
     }
 }

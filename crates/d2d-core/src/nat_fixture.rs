@@ -17,6 +17,7 @@ pub enum FixtureMode {
     PortRestrictedCone,
     MultiBladeRandomSymmetric,
     Pba64Symmetric,
+    FourBladePba64Spillover,
 }
 
 struct Mapping {
@@ -116,12 +117,93 @@ impl Gateway {
         panic!("cannot reserve PBA-64 NAT fixture socket block");
     }
 
+    /// Simulates China Unicom's 4-Blade PBA-64 CGNAT where `STUN_before` (`observe`) fills the
+    /// last slots of Block #1 on one blade, and subsequent `SymmetricTarget` sockets toward the
+    /// remote ConeSniper spill over into a brand-new randomly leased 64-port PBA block `[base2..base2+63]`
+    /// (`>= 4,096` ports away from Block #1), returning `(gateway, post_warmup_sentinel)` where
+    /// `post_warmup_sentinel` is the `STUN_after` observation inside that newly leased 64-port block.
+    pub async fn new_four_blade_pba64_spillover(
+        blades: Vec<Ipv4Addr>,
+        observe_sockets: usize,
+        target_sockets: usize,
+    ) -> (Arc<Self>, SocketAddr) {
+        assert_eq!(blades.len(), 4);
+        for _ in 0..100 {
+            // Block #1 across the 4 blades (used ONLY by initial `observe()` = `STUN_before`):
+            let blk1_base = (320 + (rand::random::<u16>() % 128)) * 64;
+            // Block #2 on blade[1] (`>= 8,192` ports away from `blk1_base`!), where target sockets
+            // and `STUN_after` (`post_warmup_sentinel`) land after Block #1 overflows:
+            let blk2_base = blk1_base + 8192 + (rand::random::<u16>() % 64) * 64;
+
+            let mut pre_socks = Vec::with_capacity(observe_sockets);
+            for i in 0..observe_sockets {
+                let blade = blades[i % blades.len()];
+                let port = blk1_base + 50 + (i as u16 % 14);
+                let Ok(s) = std::net::UdpSocket::bind((blade, port)) else {
+                    break;
+                };
+                let sock2: socket2::Socket = s.into();
+                crate::net_env::disable_windows_udp_connreset(&sock2);
+                sock2.set_nonblocking(true).unwrap();
+                pre_socks.push(Arc::new(UdpSocket::from_std(sock2.into()).unwrap()));
+            }
+            if pre_socks.len() != observe_sockets {
+                continue;
+            }
+
+            let target_blade = blades[1];
+            let mut post_block_socks = Vec::with_capacity(target_sockets);
+            for i in 0..target_sockets {
+                let port = blk2_base + 18 + (i as u16);
+                let Ok(s) = std::net::UdpSocket::bind((target_blade, port)) else {
+                    break;
+                };
+                let sock2: socket2::Socket = s.into();
+                crate::net_env::disable_windows_udp_connreset(&sock2);
+                sock2.set_nonblocking(true).unwrap();
+                post_block_socks.push(Arc::new(UdpSocket::from_std(sock2.into()).unwrap()));
+            }
+            if post_block_socks.len() != target_sockets {
+                continue;
+            }
+            let sentinel_port = blk2_base + 18 + (target_sockets as u16);
+            let post_sentinel = SocketAddr::new(IpAddr::V4(target_blade), sentinel_port);
+
+            // `allocations` is a LIFO stack (`pop()`): push `post_block_socks` first, then `pre_socks`
+            // on top so `observe()` consumes `pre_socks` (`blk1_base`) and subsequent peer-directed
+            // target sockets consume `post_block_socks` (`blk2_base`)!
+            let mut stack = Vec::with_capacity(observe_sockets + target_sockets);
+            for s in post_block_socks.into_iter().rev() {
+                stack.push(s);
+            }
+            for s in pre_socks.into_iter().rev() {
+                stack.push(s);
+            }
+            return (
+                Arc::new(Self {
+                    mode: FixtureMode::FourBladePba64Spillover,
+                    mappings: Default::default(),
+                    blades,
+                    allocations: tokio::sync::Mutex::new(stack),
+                    next_blade: std::sync::atomic::AtomicUsize::new(0),
+                    cancel: CancellationToken::new(),
+                }),
+                post_sentinel,
+            );
+        }
+        panic!("cannot reserve 4-blade PBA-64 spillover NAT fixture blocks");
+    }
+
     pub fn is_legacy_sequential(&self) -> bool {
         self.mode == FixtureMode::LegacySequential
     }
 
     pub fn is_pba(&self) -> bool {
         self.mode == FixtureMode::Pba64Symmetric
+    }
+
+    pub fn is_four_blade_spillover(&self) -> bool {
+        self.mode == FixtureMode::FourBladePba64Spillover
     }
 
     pub fn is_cone(&self) -> bool {
@@ -157,7 +239,8 @@ impl Gateway {
             FixtureMode::PortRestrictedCone => (local_port, IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             FixtureMode::LegacySequential
             | FixtureMode::MultiBladeRandomSymmetric
-            | FixtureMode::Pba64Symmetric => (local_port, remote.ip()),
+            | FixtureMode::Pba64Symmetric
+            | FixtureMode::FourBladePba64Spillover => (local_port, remote.ip()),
         };
         let mut entries = self.mappings.lock().await;
         if let Some(mapping) = entries.get(&key) {
@@ -165,7 +248,9 @@ impl Gateway {
             return mapping.socket.clone();
         }
         let external = match self.mode {
-            FixtureMode::LegacySequential | FixtureMode::Pba64Symmetric => self
+            FixtureMode::LegacySequential
+            | FixtureMode::Pba64Symmetric
+            | FixtureMode::FourBladePba64Spillover => self
                 .allocations
                 .lock()
                 .await

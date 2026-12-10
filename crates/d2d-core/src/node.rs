@@ -21,7 +21,7 @@ use d2d_protocol::{
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -44,6 +44,7 @@ const NAT_PROFILE_MSG: u8 = 9;
 const TCP_PUNCH_SYNC: u8 = 10;
 const PEER_WITNESS: u8 = 11;
 const PEER_FORWARD: u8 = 12;
+const PUNCH_SYNC: u8 = 13;
 #[cfg(test)]
 static START_DELAYS: std::sync::OnceLock<Mutex<HashMap<String, Duration>>> =
     std::sync::OnceLock::new();
@@ -56,11 +57,29 @@ pub(crate) fn delay_start_for_test(name: &str, delay: Duration) {
         .insert(name.into(), delay);
 }
 
+#[derive(Clone, Copy)]
+struct MainUdpMapping {
+    primary: SocketAddr,
+    alternate: Option<SocketAddr>,
+    corroborated: bool,
+}
+
 struct PunchState {
     generation: u64,
     sockets: Vec<Arc<tokio::net::UdpSocket>>,
     candidates: Vec<SocketAddr>,
     sniper_endpoint: Option<SocketAddr>,
+    alternate_sniper_endpoint: Option<SocketAddr>,
+    stun_verified: bool,
+    use_main_udp_sniper: bool,
+    post_candidates: Vec<SocketAddr>,
+    priority_targets: Vec<SocketAddr>,
+    probed_priority: HashSet<SocketAddr>,
+    priority_cursor: usize,
+    sniper_probes_sent: usize,
+    post_warmup_sampled: bool,
+    post_expansion_sampled: bool,
+    pending_extra_target_from: Option<usize>,
     role: punch::PunchRole,
     permits: Vec<tokio::sync::OwnedSemaphorePermit>,
     cancel: CancellationToken,
@@ -69,6 +88,33 @@ struct PunchState {
     birthday_expanded: bool,
     feistel_cursor: u32,
     feistel_seed: u32,
+    fire_at: Option<Instant>,
+    stage1_synced: bool,
+    target_ready_rx: bool,
+    target_wait_until: Option<Instant>,
+    pending_target_warmup: bool,
+    stage4_synced: bool,
+}
+impl PunchState {
+    fn select_cone_socket(&mut self, main: Option<MainUdpMapping>, preferred_wan: Option<IpAddr>) {
+        if !self.use_main_udp_sniper {
+            let observed_aux = self.candidates.first().copied().filter(|_| self.stun_verified);
+            self.sniper_endpoint = self.sniper_endpoint.or(observed_aux)
+                .filter(|ep| preferred_wan.is_none_or(|wan| ep.ip() == wan));
+        }
+        if let Some(main) = main.filter(|m| {
+            m.corroborated || self.sniper_endpoint.is_none() || self.use_main_udp_sniper
+        }) {
+            self.use_main_udp_sniper = true;
+            self.sniper_endpoint = Some(main.primary);
+            self.alternate_sniper_endpoint = main.alternate;
+            for ep in main.alternate.into_iter().chain([main.primary]) {
+                self.candidates.retain(|&c| c != ep);
+                self.candidates.insert(0, ep);
+            }
+            self.candidates.truncate(48);
+        }
+    }
 }
 impl Drop for PunchState {
     fn drop(&mut self) {
@@ -86,6 +132,13 @@ impl std::error::Error for LocalCongestion {}
 pub struct AppPacket {
     pub source: NodeId,
     pub payload: Vec<u8>,
+}
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConeFixture {
+    AuxiliaryTimeout,
+    ObservedAuxiliary,
+    AlternateWanOnly,
 }
 enum Command {
     Send {
@@ -122,11 +175,33 @@ enum Command {
     PunchFixture {
         gateway: Arc<crate::nat_fixture::Gateway>,
         start: bool,
+        suppress_initial_sniper: bool,
         answer: oneshot::Sender<()>,
+    },
+    #[cfg(test)]
+    SimulateLateNatMapping {
+        mapping: String,
+        answer: oneshot::Sender<()>,
+    },
+    #[cfg(test)]
+    SimulateTcpStunSequence {
+        endpoints: Vec<SocketAddr>,
+        answer: oneshot::Sender<String>,
     },
     #[cfg(test)]
     TcpShiftFixture {
         answer: oneshot::Sender<(u16, SocketAddr, i16)>,
+    },
+    #[cfg(test)]
+    SimulateConePunch {
+        fake_lan_port: u16,
+        fixture: ConeFixture,
+        answer: oneshot::Sender<(Option<SocketAddr>, bool, Vec<SocketAddr>, Vec<SocketAddr>)>,
+    },
+    #[cfg(test)]
+    SimulatePostWarmup {
+        candidates: Vec<SocketAddr>,
+        answer: oneshot::Sender<()>,
     },
 }
 pub struct NodeHandle {
@@ -135,7 +210,7 @@ pub struct NodeHandle {
     pub inbox: Arc<tokio::sync::Mutex<mpsc::Receiver<AppPacket>>>,
     cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
-    log: diagnostics::Shared,
+    pub(crate) log: diagnostics::Shared,
 }
 impl NodeHandle {
     pub async fn export_debug(&self) -> serde_json::Value {
@@ -184,16 +259,50 @@ impl NodeHandle {
         gateway: Arc<crate::nat_fixture::Gateway>,
         start: bool,
     ) {
+        self.punch_fixture_opts(gateway, start, false).await;
+    }
+    #[cfg(test)]
+    pub(crate) async fn punch_fixture_opts(
+        &self,
+        gateway: Arc<crate::nat_fixture::Gateway>,
+        start: bool,
+        suppress_initial_sniper: bool,
+    ) {
         let (answer, done) = oneshot::channel();
         self.commands
             .send(Command::PunchFixture {
                 gateway,
                 start,
+                suppress_initial_sniper,
                 answer,
             })
             .await
             .unwrap();
         done.await.unwrap();
+    }
+    #[cfg(test)]
+    pub(crate) async fn simulate_late_nat_mapping_for_test(&self, mapping: &str) {
+        let (answer, done) = oneshot::channel();
+        self.commands
+            .send(Command::SimulateLateNatMapping {
+                mapping: mapping.to_owned(),
+                answer,
+            })
+            .await
+            .unwrap();
+        done.await.unwrap();
+    }
+    #[cfg(test)]
+    pub(crate) async fn simulate_tcp_stun_sequence_for_test(
+        &self,
+        endpoints: Vec<SocketAddr>,
+    ) -> String {
+        let (answer, done) = oneshot::channel();
+        self.commands
+            .send(Command::SimulateTcpStunSequence { endpoints, answer })
+            .await
+            .unwrap();
+        done.await.unwrap()
     }
     #[cfg(test)]
     pub(crate) async fn udp_address_for_test(&self) -> SocketAddr {
@@ -212,6 +321,32 @@ impl NodeHandle {
             .await
             .unwrap();
         rx.await.unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) async fn simulate_cone_punch_for_test(
+        &self,
+        fake_lan_port: u16,
+        fixture: ConeFixture,
+    ) -> (Option<SocketAddr>, bool, Vec<SocketAddr>, Vec<SocketAddr>) {
+        let (answer, rx) = oneshot::channel();
+        self.commands
+            .send(Command::SimulateConePunch {
+                fake_lan_port,
+                fixture,
+                answer,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) async fn simulate_post_warmup_for_test(&self, candidates: Vec<SocketAddr>) {
+        let (answer, rx) = oneshot::channel();
+        self.commands
+            .send(Command::SimulatePostWarmup { candidates, answer })
+            .await
+            .unwrap();
+        rx.await.unwrap();
     }
     #[cfg(test)]
     pub(crate) async fn candidate_for_test(&self, endpoint: SocketAddr) -> Result<()> {
@@ -564,6 +699,7 @@ struct Peer {
     tcp_punch_round: u64,
     tcp_punch_rx_round: u64,
     dead_tcp_targets: HashMap<SocketAddr, (u8, Instant)>,
+    direct_established: CancellationToken,
     witness_sent: HashSet<SocketAddr>,
     forward_tokens: f64,
     forward_updated: Instant,
@@ -605,10 +741,49 @@ impl Peer {
         self.probe_cursor = 0;
         self.dial_cursor = 0;
         self.last_dial = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        if !self.agreement.has_direct_primary() {
+            self.direct_established = CancellationToken::new();
+        }
     }
     fn needs_direct_upgrade(&self, forced: Option<&str>) -> bool {
         let allows_direct = forced.is_none_or(|f| matches!(f, "udp" | "tcp" | "quic"));
         allows_direct && !self.agreement.has_direct_primary()
+    }
+    /// Estimates one-way relay latency (in ms) from measured relay SRTT so bilateral
+    /// UDP/TCP hole-punching countdowns align in real wall-clock time without relying
+    /// on system NTP clocks (which often drift by >1s across mobile & desktop devices).
+    fn relay_one_way_ms(
+        &self,
+        relay_statuses: &[RelayStatusSnapshot],
+        allow_loopback: bool,
+    ) -> u64 {
+        for kind in [PathKind::RelayTcp, PathKind::RelayUdp, PathKind::RelayQuic] {
+            if let Some(srtt) = self
+                .scheduler
+                .metrics
+                .iter()
+                .find(|(k, m)| k.kind == kind && m.samples > 0 && m.srtt.is_finite())
+                .map(|(_, m)| m.srtt)
+            {
+                return ((srtt * 0.5).round() as u64).clamp(1, 300);
+            }
+        }
+        if let Some(rtt) = relay_statuses
+            .iter()
+            .find(|r| r.active)
+            .and_then(|r| r.rtt_ms)
+            .filter(|v| v.is_finite())
+        {
+            return ((rtt * 0.5).round() as u64).clamp(1, 300);
+        }
+        if allow_loopback { 2 } else { 35 }
+    }
+    fn active_suppressed_tcp(&self) -> HashSet<SocketAddr> {
+        let now = Instant::now();
+        self.dead_tcp_targets
+            .iter()
+            .filter_map(|(&addr, &(strikes, until))| (strikes >= 2 && until > now).then_some(addr))
+            .collect()
     }
     fn remember_route(&mut self, route: Route) {
         let key = route.key();
@@ -752,8 +927,85 @@ struct Engine<'a> {
     blocked_direct_peers: HashSet<NodeId>,
 }
 
+async fn resolve_relay_addrs(
+    host: &str,
+    port: u16,
+    physical_v4: Option<Ipv4Addr>,
+) -> Result<Vec<SocketAddr>> {
+    let mut out = Vec::new();
+    if let Ok(iter) = tokio::net::lookup_host((host, port)).await {
+        for addr in iter {
+            if !net_env::is_fake_ip(addr.ip()) && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    if out.is_empty() {
+        for addr in net_env::resolve_clean(&format!("{host}:{port}"), physical_v4).await {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn connect_ws_direct(
+    url: &Url,
+    relay_token: Option<&str>,
+    addresses: &[SocketAddr],
+    physical_v4: Option<Ipv4Addr>,
+    primary_if_v4: Option<u32>,
+    ws_config: WebSocketConfig,
+) -> std::result::Result<
+    (
+        tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let build_req = || -> std::result::Result<_, tokio_tungstenite::tungstenite::Error> {
+        let mut req = url.as_str().into_client_request()?;
+        if let Some(token) = relay_token {
+            if let Ok(val) = format!("Bearer {token}").parse() {
+                req.headers_mut().insert("Authorization", val);
+            }
+        }
+        Ok(req)
+    };
+    let use_direct_nic = (physical_v4.is_some() || primary_if_v4.is_some())
+        && addresses.iter().any(|a| a.is_ipv4() && !a.ip().is_loopback());
+    if use_direct_nic {
+        for &addr in addresses
+            .iter()
+            .filter(|a| a.is_ipv4() && !a.ip().is_loopback())
+            .take(2)
+        {
+            if let Ok(Ok(tcp_stream)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                net_env::connect_tcp_direct(addr, physical_v4, primary_if_v4),
+            )
+            .await
+            {
+                let req = build_req()?;
+                return tokio_tungstenite::client_async_tls_with_config(
+                    req,
+                    tcp_stream,
+                    Some(ws_config),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+    let req = build_req()?;
+    connect_async_with_config(req, Some(ws_config), true).await
+}
+
 async fn probe_relay_candidates(
     urls: &[Url],
+    physical_v4: Option<Ipv4Addr>,
+    primary_if_v4: Option<u32>,
     cancel: &CancellationToken,
 ) -> Vec<(Url, Option<f64>)> {
     if urls.len() <= 1 {
@@ -767,9 +1019,9 @@ async fn probe_relay_candidates(
             let port = u.port_or_known_default().unwrap_or(443);
             let t0 = Instant::now();
             let probe = async {
-                let mut addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
-                let first = addrs.next().context("no addr")?;
-                let stream = TcpStream::connect(first).await?;
+                let addrs = resolve_relay_addrs(&host, port, physical_v4).await?;
+                let first = *addrs.first().context("no addr")?;
+                let stream = net_env::connect_tcp_direct(first, physical_v4, primary_if_v4).await?;
                 drop(stream);
                 Ok::<f64, anyhow::Error>(t0.elapsed().as_secs_f64() * 1000.0)
             };
@@ -808,13 +1060,27 @@ async fn run_session(
 ) -> Result<()> {
     let cancel = outer_cancel.child_token();
     let _guard = cancel.clone().drop_guard();
+    let local_env = net_env::discover_local_endpoints(
+        config.ip.cidr,
+        config.allow_loopback_candidates,
+    );
+    let session_egress_v4 = (!config.allow_loopback_candidates)
+        .then(|| local_env.physical_v4.first().copied())
+        .flatten();
+    let session_egress_if_v4 = local_env.primary_if_v4;
     let mut candidate_urls = config.relay_urls()?;
     for extra in learned_relays.iter() {
         if !candidate_urls.contains(extra) && candidate_urls.len() < 16 {
             candidate_urls.push(extra.clone());
         }
     }
-    let probed = probe_relay_candidates(&candidate_urls, &cancel).await;
+    let probed = probe_relay_candidates(
+        &candidate_urls,
+        session_egress_v4,
+        session_egress_if_v4,
+        &cancel,
+    )
+    .await;
     if cancel.is_cancelled() {
         return Ok(());
     }
@@ -844,13 +1110,13 @@ async fn run_session(
         let port = url.port_or_known_default().unwrap_or(443);
         let addresses = match tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::net::lookup_host((host.as_str(), port)),
+            resolve_relay_addrs(&host, port, session_egress_v4),
         )
         .await
         {
-            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+            Ok(Ok(list)) => list,
             Ok(Err(e)) => {
-                last_conn_err = Some(e.into());
+                last_conn_err = Some(e);
                 continue;
             }
             Err(_) => {
@@ -869,13 +1135,14 @@ async fn run_session(
                 }));
         let mut attempted_admission = false;
         let attempt_ws = loop {
-            let mut request = url.as_str().into_client_request()?;
-            if let Some(token) = &relay_token {
-                request
-                    .headers_mut()
-                    .insert("Authorization", format!("Bearer {token}").parse()?);
-            }
-            let connect = connect_async_with_config(request, Some(ws_config), true);
+            let connect = connect_ws_direct(
+                &url,
+                relay_token.as_deref(),
+                &addresses,
+                session_egress_v4,
+                session_egress_if_v4,
+                ws_config,
+            );
             let result = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 result = tokio::time::timeout(Duration::from_secs(10), connect) => result,
@@ -1096,29 +1363,31 @@ async fn run_session(
             }
         }
     });
+    let relay_is_loopback = connected_ip.is_some_and(|ip| ip.is_loopback())
+        || addresses.iter().all(|a| a.ip().is_loopback());
+    let main_udp_v4 = (!relay_is_loopback).then_some(session_egress_v4).flatten();
+    let main_udp_if = (!relay_is_loopback).then_some(session_egress_if_v4).flatten();
     let stun_pending = Arc::new(Mutex::new(HashMap::new()));
     let udp = crate::shared_udp::SharedUdp::new(
-        transport::dual_stack_socket()?,
+        transport::dual_stack_socket_on(main_udp_v4, main_udp_if)?,
         event_tx.clone(),
         stun_pending.clone(),
     )?;
     let udp_port_local = udp.local_addr()?.port();
     let (quic, fingerprint) = transport::make_shared_quic_endpoint(udp.clone())?;
     let quic_port_local = quic.local_addr()?.port();
-    let tcp = bind_tcp()?;
+    let tcp = bind_tcp_on(main_udp_v4, main_udp_if)?;
     let tcp_port_local = tcp.local_addr()?.port();
     spawn_acceptors(tcp, quic.clone(), event_tx.clone(), cancel.clone());
-    let local_env = net_env::discover_local_endpoints(
-        config.ip.cidr,
-        config.allow_loopback_candidates,
-    );
     let local = local_env.local_ips.clone();
     let mut secondary_udp = Vec::new();
-    for &sec_ip in local_env.physical_v4.iter().skip(1).take(2) {
-        if let Ok(sock) = net_env::bind_udp_v4_on(Some(sec_ip)) {
-            let sock = Arc::new(sock);
-            punch::read(sock.clone(), event_tx.clone(), cancel.clone());
-            secondary_udp.push(sock);
+    if !config.allow_loopback_candidates {
+        for &sec_ip in local_env.physical_v4.iter().skip(1).take(2) {
+            if let Ok(sock) = net_env::bind_udp_v4_on(Some(sec_ip)) {
+                let sock = Arc::new(sock);
+                punch::read(sock.clone(), event_tx.clone(), cancel.clone());
+                secondary_udp.push(sock);
+            }
         }
     }
     let ipv6_net = config.ip.effective_ipv6_net(&key.id);
@@ -1394,6 +1663,8 @@ async fn run_session(
         serde_json::json!({
             "local_ips": engine.local_env.local_ips,
             "physical_v4": engine.local_env.physical_v4,
+            "primary_if_v4": engine.local_env.primary_if_v4,
+            "primary_if_name": engine.local_env.primary_if_name,
             "gateways": engine.local_env.gateways,
             "lan_subnets": engine.local_env.lan_subnets,
             "has_global_ipv6": engine.local_env.local_ips.iter().any(|ip| ip.is_ipv6() && discovery::public_ip(*ip)),
@@ -1418,7 +1689,10 @@ fn parse_observed_ip(raw: &str) -> Option<IpAddr> {
         .filter(|ip| discovery::public_ip(*ip) && !net_env::is_fake_ip(*ip))
 }
 
-fn bind_tcp() -> Result<TcpListener> {
+fn bind_tcp_on(
+    physical_v4: Option<Ipv4Addr>,
+    physical_if_v4: Option<u32>,
+) -> Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::STREAM,
@@ -1448,12 +1722,12 @@ fn bind_tcp() -> Result<TcpListener> {
         s.bind(&"0.0.0.0:0".parse::<SocketAddr>().unwrap().into())?;
         Ok::<_, std::io::Error>(s)
     })?;
+    if physical_v4.is_some() || physical_if_v4.is_some() {
+        net_env::bind_socket_to_physical_v4(&socket, physical_v4, physical_if_v4);
+    }
     socket.set_nonblocking(true)?;
     socket.listen(128)?;
     Ok(TcpListener::from_std(socket.into())?)
-}
-fn local_ips(config: &NodeConfig) -> Vec<IpAddr> {
-    net_env::discover_local_endpoints(config.ip.cidr, config.allow_loopback_candidates).local_ips
 }
 fn spawn_acceptors(
     tcp: TcpListener,
@@ -1486,6 +1760,117 @@ fn spawn_acceptors(
 }
 
 impl Engine<'_> {
+    fn egress_v4(&self) -> Option<Ipv4Addr> {
+        (!self.config.allow_loopback_candidates)
+            .then(|| self.local_env.physical_v4.first().copied())
+            .flatten()
+    }
+    fn egress_v4_for(&self, target: SocketAddr) -> (Option<Ipv4Addr>, Option<u32>) {
+        if self.config.allow_loopback_candidates || target.ip().is_loopback() || target.is_ipv6() {
+            return (None, None);
+        }
+        if let IpAddr::V4(dst_v4) = target.ip() {
+            if !discovery::public_ip(IpAddr::V4(dst_v4)) {
+                for &net in &self.local_env.lan_subnets {
+                    if net.contains(&dst_v4) {
+                        if let Some(&matching_v4) = self
+                            .local_env
+                            .physical_v4
+                            .iter()
+                            .find(|&&v4| net.contains(&v4))
+                        {
+                            let if_idx = if Some(matching_v4) == self.local_env.physical_v4.first().copied() {
+                                self.local_env.primary_if_v4
+                            } else {
+                                None
+                            };
+                            return (Some(matching_v4), if_idx);
+                        }
+                    }
+                }
+            }
+        }
+        (self.egress_v4(), self.local_env.primary_if_v4)
+    }
+    fn preferred_wan_ip(&self) -> Option<IpAddr> {
+        self.relay_observed_ip
+            .filter(|ip| ip.is_ipv4() && discovery::public_ip(*ip))
+    }
+    /// Infers our 1:1 port-preserved public IPv4 TCP endpoint `<preferred_wan>:<tcp_port_local>`
+    /// when external TCP STUN / `/whoami` is temporarily blocked or delayed, ONLY after `>= 2`
+    /// distinct UDP STUN servers have empirically verified 1:1 port preservation on our primary WAN
+    /// (`mapped.ip() == wan_ip && mapped.port() == local_udp_port`).
+    fn inferred_port_preserved_tcp(&self, allow_lo: bool) -> Option<SocketAddr> {
+        if self.tcp_port_local < punch::EPHEMERAL_BASE || self.local_profile.local_udp_port == 0 {
+            return None;
+        }
+        let pairs = self.observed_server_pairs(allow_lo);
+        if pairs.len() < 2 {
+            return None;
+        }
+        let wan_ip = self
+            .preferred_wan_ip()
+            .or_else(|| self.main_udp_cone_mapping().map(|m| m.primary.ip()))?;
+        let preserved = pairs
+            .iter()
+            .filter(|(_, mapped)| {
+                mapped.ip() == wan_ip && mapped.port() == self.local_profile.local_udp_port
+            })
+            .count();
+        if preserved >= 2 && preserved * 3 >= pairs.len() * 2 {
+            Some(SocketAddr::new(wan_ip, self.tcp_port_local))
+        } else {
+            None
+        }
+    }
+    /// Builds `(tcp_candidates, stable_tcp_endpoint)` for `TcpPunchSync`, preferring our primary
+    /// commercial `preferred_wan_ip()` on Dual-WAN routers and falling back to verified 1:1
+    /// port-preserved WAN inference when external TCP STUN `:3478` is filtered.
+    fn effective_local_tcp_candidates(
+        &self,
+        allow_lo: bool,
+    ) -> (Vec<SocketAddr>, Option<SocketAddr>) {
+        let pref_wan = self.preferred_wan_ip();
+        let mut cands: Vec<SocketAddr> = if !self.local_profile.tcp_public.is_empty() {
+            self.local_profile.tcp_public.clone()
+        } else {
+            self.advert
+                .tcp
+                .iter()
+                .copied()
+                .filter(|a| {
+                    discovery::public_ip(a.ip()) || (allow_lo && a.ip().is_loopback())
+                })
+                .collect()
+        };
+        if cands.is_empty() {
+            if let Some(inferred) = self.inferred_port_preserved_tcp(allow_lo) {
+                return (vec![inferred], self.local_profile.upnp_tcp.or(Some(inferred)));
+            }
+        }
+        cands.sort_by_key(|a| (Some(a.ip()) != pref_wan, !a.is_ipv4()));
+        let stable = self.local_profile.upnp_tcp.or_else(|| {
+            let tcp_eim = self.local_profile.tcp_mapping == "endpoint_independent"
+                || (self.local_profile.tcp_mapping.is_empty()
+                    && (punch::is_cone_mapping(&self.local_profile.mapping)
+                        || self.observed_cone_mapping())
+                    && cands.iter().any(|a| {
+                        a.is_ipv4()
+                            && a.port() == self.tcp_port_local
+                            && pref_wan.is_none_or(|w| a.ip() == w)
+                    }));
+            tcp_eim
+                .then(|| {
+                    cands
+                        .iter()
+                        .copied()
+                        .find(|a| a.is_ipv4() && pref_wan.is_none_or(|w| a.ip() == w))
+                        .or_else(|| cands.iter().copied().find(SocketAddr::is_ipv4))
+                })
+                .flatten()
+        });
+        (cands, stable)
+    }
     fn trace(&self, kind: &str, detail: serde_json::Value) {
         self.log.lock().unwrap().record(kind, detail);
     }
@@ -1564,12 +1949,15 @@ impl Engine<'_> {
                     },
                     "remote_nat_profile": p.remote_profile,
                     "remote_sniper_endpoint": p.remote_plan.as_ref().and_then(|pl| pl.sniper_endpoint),
+                    "remote_alternate_sniper_endpoint": p.remote_plan.as_ref().and_then(|pl| pl.alternate_sniper_endpoint),
                     "remote_punch_plan_count": p.remote_plan.as_ref().map(|pl| pl.candidates.len()).unwrap_or(0),
                     "remote_punch_plan_sample": p.remote_plan.as_ref().map(|pl| pl.candidates.iter().take(12).copied().collect::<Vec<_>>()),
                     "local_punch": p.punch.as_ref().map(|st| serde_json::json!({
                         "generation": st.generation.to_string(),
                         "role": st.role,
                         "sniper_endpoint": st.sniper_endpoint,
+                        "alternate_sniper_endpoint": st.alternate_sniper_endpoint,
+                        "use_main_udp_sniper": st.use_main_udp_sniper,
                         "sockets": st.sockets.len(),
                         "candidates_count": st.candidates.len(),
                         "candidates_sample": st.candidates.iter().take(12).copied().collect::<Vec<_>>(),
@@ -1590,6 +1978,8 @@ impl Engine<'_> {
             "net_env": {
                 "local_ips": self.local_env.local_ips,
                 "physical_v4": self.local_env.physical_v4,
+                "primary_if_v4": self.local_env.primary_if_v4,
+                "primary_if_name": self.local_env.primary_if_name,
                 "gateways": self.local_env.gateways,
                 "lan_subnets": self.local_env.lan_subnets,
                 "relay_observed_ip": self.relay_observed_ip,
@@ -1777,6 +2167,7 @@ impl Engine<'_> {
             Command::PunchFixture {
                 gateway,
                 start,
+                suppress_initial_sniper,
                 answer,
             } => {
                 self.nat_fixture = Some(gateway.clone());
@@ -1799,10 +2190,17 @@ impl Engine<'_> {
                 peer.scheduler.locked = false;
                 peer.agreement.failed();
                 if start {
+                    if suppress_initial_sniper {
+                        self.local_profile.mapping.clear();
+                        self.observed.clear();
+                    }
                     let cancel = self.cancel.child_token();
                     let mut sockets = Vec::new();
                     let mut candidates = Vec::new();
-                    let sock_count = if gateway.is_legacy_sequential() || gateway.is_pba() {
+                    let sock_count = if gateway.is_four_blade_spillover()
+                        || gateway.is_legacy_sequential()
+                        || gateway.is_pba()
+                    {
                         4
                     } else if gateway.is_cone() {
                         8
@@ -1838,7 +2236,9 @@ impl Engine<'_> {
                             .collect();
                         self.profile_revision += 1;
                     }
-                    let sniper_endpoint = gateway.is_cone().then(|| candidates[0]);
+                    let sniper_endpoint =
+                        (gateway.is_cone() && !suppress_initial_sniper).then(|| candidates[0]);
+                    peer.discovery_done = false;
                     peer.discovery_until = Instant::now() + Duration::from_secs(36);
                     peer.scheduler.rediscover();
                     peer.round_signal_pending = false;
@@ -1847,6 +2247,17 @@ impl Engine<'_> {
                         sockets,
                         candidates,
                         sniper_endpoint,
+                        alternate_sniper_endpoint: None,
+                        stun_verified: true,
+                        use_main_udp_sniper: false,
+                        post_candidates: Vec::new(),
+                        priority_targets: Vec::new(),
+                        probed_priority: HashSet::new(),
+                        priority_cursor: 0,
+                        sniper_probes_sent: 0,
+                        post_warmup_sampled: false,
+                        post_expansion_sampled: false,
+                        pending_extra_target_from: None,
                         role: if gateway.is_legacy_sequential() || gateway.is_pba() {
                             punch::PunchRole::DualSymmetric
                         } else {
@@ -1859,7 +2270,217 @@ impl Engine<'_> {
                         birthday_expanded: gateway.is_legacy_sequential() || gateway.is_pba(),
                         feistel_cursor: 0,
                         feistel_seed: rand::random(),
+                        fire_at: None,
+                        stage1_synced: false,
+                        target_ready_rx: false,
+                        target_wait_until: None,
+                        pending_target_warmup: false,
+                        stage4_synced: false,
                     });
+                }
+                let _ = answer.send(());
+            }
+            #[cfg(test)]
+            Command::SimulateLateNatMapping { mapping, answer } => {
+                let mut report = nat::NatReport::default();
+                report.mapping = mapping.clone();
+                report.profile.mapping = mapping;
+                let _ = self.handle_event(NetworkEvent::NatReport(report)).await;
+                let _ = answer.send(());
+            }
+            #[cfg(test)]
+            Command::SimulateTcpStunSequence { endpoints, answer } => {
+                self.local_profile.tcp_public.clear();
+                self.local_profile.tcp_mapping.clear();
+                self.local_profile.tcp_step = 0;
+                for ep in endpoints {
+                    let _ = self.handle_event(NetworkEvent::TcpStun { endpoint: ep }).await;
+                }
+                let _ = answer.send(self.local_profile.tcp_mapping.clone());
+            }
+            #[cfg(test)]
+            Command::SimulateConePunch {
+                fake_lan_port,
+                fixture,
+                answer,
+            } => {
+                // First verify `select_punch_stun_servers` against BOTH the exact campus multi-WAN
+                // Cone observation set AND China Unicom's 4-blade CGNAT observation set!
+                let saved_relay_udp = self.relay_udp;
+                let saved_relay_obs = self.relay_observed_ip;
+                self.relay_udp = Some("117.72.222.251:6969".parse().unwrap());
+                self.relay_observed_ip = Some("218.75.230.190".parse().unwrap());
+                self.observed.clear();
+                self.observed.insert(
+                    "46.225.95.169:3478".into(),
+                    "218.75.230.190:60551".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "52.26.251.34:3478".into(),
+                    "218.75.230.190:60551".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "162.159.207.0:3478".into(),
+                    "202.197.226.187:60542".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "175.6.157.107:3478".into(),
+                    "218.75.230.190:60551".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "117.72.222.251:6969".into(),
+                    "218.75.230.190:60551".parse().unwrap(),
+                );
+                let cone_servers = self.select_punch_stun_servers(true);
+
+                // Also verify the exact `Dots2Dots-debug-1796823811.json` state where only
+                // `"native-relay"` (`218.75.230.190`) and CERNET Cloudflare (`202.197.226.187`)
+                // were observed: must NEVER include CERNET `162.159.207.0:3478`!
+                self.observed.clear();
+                self.observed.insert(
+                    "native-relay".into(),
+                    "218.75.230.190:49406".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "162.159.207.0:3478".into(),
+                    "202.197.226.187:55799".parse().unwrap(),
+                );
+                let sparse_cone_servers = self.select_punch_stun_servers(true);
+                assert_eq!(
+                    sparse_cone_servers,
+                    vec!["117.72.222.251:6969".parse::<SocketAddr>().unwrap()],
+                    "sparse Dual-WAN Cone selector must map native-relay and reject CERNET outlier"
+                );
+
+                self.relay_observed_ip = Some("116.162.236.93".parse().unwrap());
+                self.observed.clear();
+                self.observed.insert(
+                    "117.72.222.251:6969".into(),
+                    "116.162.236.93:51210".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "46.225.95.169:3478".into(),
+                    "116.162.236.29:56501".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "175.6.157.107:3478".into(),
+                    "116.162.236.157:40371".parse().unwrap(),
+                );
+                self.observed.insert(
+                    "162.159.207.0:3478".into(),
+                    "116.162.236.221:33412".parse().unwrap(),
+                );
+                let sym_servers = self.select_punch_stun_servers(false);
+                self.relay_udp = saved_relay_udp;
+                self.relay_observed_ip = saved_relay_obs;
+
+                // Only the main mapping is reachable from this peer. The auxiliary port may
+                // have timed out or been observed successfully on the path to a STUN server.
+                let real_udp_ep = SocketAddr::new(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                    self.udp.local_addr().unwrap().port(),
+                );
+                self.observed.clear();
+                self.observed
+                    .insert("117.72.222.251:6969".into(), real_udp_ep);
+                self.observed
+                    .insert("175.6.157.107:3478".into(), real_udp_ep);
+                if fixture == ConeFixture::AlternateWanOnly {
+                    // Observers mostly see one WAN. Only the second mapping accepts
+                    // traffic on the route between these two nodes.
+                    let primary = SocketAddr::from(([127, 0, 0, 8], fake_lan_port));
+                    for i in 1..=6 {
+                        self.observed.insert(format!("192.0.2.{i}:3478"), primary);
+                    }
+                    self.advert.udp.push(primary);
+                    self.publish().unwrap();
+                }
+                self.local_profile.mapping = "quasi_cone".into();
+                let id = *self.peers.keys().next().unwrap();
+                let generation: u64 = rand::random();
+                let cancel = self.cancel.child_token();
+                {
+                    let peer = self.peers.get_mut(&id).unwrap();
+                    peer.routes.retain(|k, _| k.kind.is_relay());
+                    peer.scheduler.metrics.clear();
+                    peer.scheduler.selected = None;
+                    peer.scheduler.locked = false;
+                    peer.agreement.failed();
+                    peer.discovery_done = false;
+                    peer.discovery_until = Instant::now() + Duration::from_secs(36);
+                    peer.scheduler.rediscover();
+                    peer.round_signal_pending = false;
+                    peer.punch = Some(PunchState {
+                        generation,
+                        sockets: Vec::new(),
+                        candidates: Vec::new(),
+                        sniper_endpoint: None,
+                        alternate_sniper_endpoint: None,
+                        stun_verified: false,
+                        use_main_udp_sniper: false,
+                        post_candidates: Vec::new(),
+                        priority_targets: Vec::new(),
+                        probed_priority: HashSet::new(),
+                        priority_cursor: 0,
+                        sniper_probes_sent: 0,
+                        post_warmup_sampled: false,
+                        post_expansion_sampled: false,
+                        pending_extra_target_from: None,
+                        role: punch::PunchRole::Standard,
+                        permits: Vec::new(),
+                        cancel,
+                        announced: false,
+                        attempts: 0,
+                        birthday_expanded: false,
+                        feistel_cursor: 0,
+                        feistel_seed: rand::random(),
+                        fire_at: None,
+                        stage1_synced: false,
+                        target_ready_rx: false,
+                        target_wait_until: None,
+                        pending_target_warmup: false,
+                        stage4_synced: false,
+                    });
+                }
+                let fake_sock =
+                    Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let fake_ep =
+                    SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), fake_lan_port);
+                let _ = self
+                    .handle_event(NetworkEvent::PunchReady {
+                        peer: id,
+                        generation,
+                        sockets: vec![fake_sock],
+                        candidates: vec![fake_ep],
+                        sniper_endpoint: (fixture != ConeFixture::AuxiliaryTimeout).then_some(fake_ep),
+                        stun_verified: fixture != ConeFixture::AuxiliaryTimeout,
+                        permits: Vec::new(),
+                    })
+                    .await;
+                let (sniper_ep, use_main) = self
+                    .peers
+                    .get(&id)
+                    .and_then(|p| p.punch.as_ref())
+                    .map(|s| (s.sniper_endpoint, s.use_main_udp_sniper))
+                    .unwrap_or((None, false));
+                let _ = answer.send((sniper_ep, use_main, cone_servers, sym_servers));
+            }
+            #[cfg(test)]
+            Command::SimulatePostWarmup { candidates, answer } => {
+                let id = *self.peers.keys().next().unwrap();
+                let maybe_gen = self
+                    .peers
+                    .get(&id)
+                    .and_then(|p| p.punch.as_ref())
+                    .map(|s| s.generation);
+                if let Some(generation) = maybe_gen {
+                    let _ = self
+                        .handle_event(NetworkEvent::PunchPostWarmup {
+                            peer: id,
+                            generation,
+                            candidates,
+                        })
+                        .await;
                 }
                 let _ = answer.send(());
             }
@@ -1930,8 +2551,30 @@ impl Engine<'_> {
             }
             NetworkEvent::RouteReady { peer, route } => {
                 self.trace("route_ready",serde_json::json!({"peer":peer.to_string(),"transport":route.key().kind.as_str(),"endpoint":route.key().endpoint}));
-                if let Some(p) = self.peers.get_mut(&peer) {
-                    p.remember_route(route);
+                let immediate_probe = if let Some(p) = self.peers.get_mut(&peer) {
+                    let key = route.key();
+                    p.remember_route(route.clone());
+                    matches!(route, Route::Tcp { .. })
+                        && p.session.is_some()
+                        && p.needs_direct_upgrade(self.config.transport.as_deref())
+                        && !self
+                            .probes
+                            .iter()
+                            .any(|((pid, _), (k, _, _))| *pid == peer && *k == key)
+                } else {
+                    false
+                };
+                if immediate_probe {
+                    let nonce = rand::random::<u64>();
+                    let mut ping = vec![frame::PING];
+                    ping.extend_from_slice(&nonce.to_be_bytes());
+                    let path = route.key();
+                    if self.send_payload(peer, &ping, Some(route)).await.is_ok() {
+                        self.probes.insert((peer, nonce), (path, Instant::now(), false));
+                        if let Some(p) = self.peers.get_mut(&peer) {
+                            p.discovery_probes_sent += 1;
+                        }
+                    }
                 }
             }
             NetworkEvent::RelayQuicReady(c) => {
@@ -1952,6 +2595,13 @@ impl Engine<'_> {
                     self.observed.insert("latest".into(), endpoint);
                 }
                 self.add_udp_candidate(endpoint)?;
+                if self.local_profile.mapping.is_empty() && self.observed_cone_mapping() {
+                    self.local_profile.mapping = "endpoint_independent_observed".into();
+                    self.profile_revision += 1;
+                }
+                if punch::is_cone_mapping(&self.local_profile.mapping) {
+                    self.upgrade_active_punches_to_cone_sniper();
+                }
             }
             NetworkEvent::NatReport(report) => {
                 self.trace(
@@ -1965,7 +2615,9 @@ impl Engine<'_> {
                         "profile": report.profile,
                     }),
                 );
-                self.local_profile.mapping = report.profile.mapping.clone();
+                if !report.profile.mapping.is_empty() || self.local_profile.mapping.is_empty() {
+                    self.local_profile.mapping = report.profile.mapping.clone();
+                }
                 self.local_profile.filtering = report.profile.filtering.clone();
                 self.local_profile.port_mode = report.profile.port_mode.clone();
                 self.local_profile.step = report.profile.step;
@@ -1986,6 +2638,9 @@ impl Engine<'_> {
                 self.local_profile.latest_ports = report.profile.latest_ports.clone();
                 self.profile_revision += 1;
                 self.nat_report = report;
+                if punch::is_cone_mapping(&self.local_profile.mapping) {
+                    self.upgrade_active_punches_to_cone_sniper();
+                }
             }
             NetworkEvent::Diagnostic { kind, detail } => self.trace(&kind, detail),
             NetworkEvent::PunchReady {
@@ -1993,16 +2648,36 @@ impl Engine<'_> {
                 generation,
                 sockets,
                 candidates,
-                mut sniper_endpoint,
+                sniper_endpoint,
+                stun_verified,
                 permits,
             } => {
-                if sniper_endpoint.is_none()
-                    && punch::is_cone_mapping(&self.local_profile.mapping)
-                    && !candidates.is_empty()
-                {
-                    sniper_endpoint = candidates.first().copied();
+                #[cfg(test)]
+                let fixture_blocks_cone = self.nat_fixture.as_ref().is_some_and(|g| !g.is_cone());
+                #[cfg(not(test))]
+                let fixture_blocks_cone = false;
+                let pref_wan = self.preferred_wan_ip();
+                let known_cone = !fixture_blocks_cone && (punch::is_cone_mapping(&self.local_profile.mapping)
+                    || self.observed_cone_mapping());
+                let main = self.main_udp_cone_mapping();
+                let Some(state) = self.peers.get_mut(&peer).and_then(|p| p.punch.as_mut())
+                    .filter(|s| s.generation == generation) else { return Ok(()) };
+                for socket in &sockets {
+                    punch::read(socket.clone(), self.event_tx.clone(), state.cancel.clone());
                 }
-                self.trace("punch_ready", serde_json::json!({"peer":peer.to_string(),"generation":generation.to_string(),"sockets":sockets.len(),"sniper_endpoint":sniper_endpoint,"candidates":candidates}));
+                state.sockets = sockets;
+                state.permits = permits;
+                state.candidates = candidates;
+                state.stun_verified = stun_verified;
+                state.sniper_endpoint = sniper_endpoint.filter(|ep| pref_wan.is_none_or(|wan| ep.ip() == wan));
+                if known_cone {
+                    state.select_cone_socket(main, pref_wan);
+                }
+                let candidates = state.candidates.clone();
+                let details = serde_json::json!({"peer":peer.to_string(),"generation":generation.to_string(),
+                    "sockets":state.sockets.len(),"stun_verified":stun_verified,"use_main_udp_sniper":state.use_main_udp_sniper,
+                    "sniper_endpoint":state.sniper_endpoint,"alternate_sniper_endpoint":state.alternate_sniper_endpoint,"candidates":candidates});
+                self.trace("punch_ready", details);
                 // Ensure every STUN-discovered CGNAT blade IP is also in our signed PeerAdvert
                 // so remote Plan::valid accepts multi-blade candidate lists cleanly.
                 let mut new_blades = Vec::new();
@@ -2024,20 +2699,157 @@ impl Engine<'_> {
                 for blade_ep in new_blades {
                     let _ = self.add_udp_candidate(blade_ep);
                 }
+                let mut immediate_target_fire = None;
                 if let Some(p) = self.peers.get_mut(&peer) {
+                    let has_peer_sniper = p
+                        .remote_plan
+                        .as_ref()
+                        .and_then(|r| r.sniper_endpoint)
+                        .is_some();
                     if let Some(state) = p.punch.as_mut().filter(|s| s.generation == generation) {
-                        for socket in &sockets {
-                            punch::read(
-                                socket.clone(),
-                                self.event_tx.clone(),
-                                state.cancel.clone(),
-                            );
+                        if has_peer_sniper && state.sniper_endpoint.is_none() && !state.sockets.is_empty()
+                        {
+                            state.pending_target_warmup = true;
+                            let fire_at = Instant::now() + Duration::from_millis(2);
+                            state.fire_at = Some(fire_at);
+                            immediate_target_fire = Some((generation, fire_at));
                         }
-                        state.sockets = sockets;
-                        state.candidates = candidates;
-                        state.sniper_endpoint = sniper_endpoint;
-                        state.permits = permits;
                     }
+                }
+                if let Some((my_gen, fire_at)) = immediate_target_fire {
+                    self.schedule_punch_fire(peer, my_gen, fire_at);
+                }
+            }
+            NetworkEvent::PunchPostWarmup {
+                peer,
+                generation,
+                candidates,
+            } => {
+                self.trace(
+                    "punch_post_warmup",
+                    serde_json::json!({
+                        "peer": peer.to_string(),
+                        "generation": generation.to_string(),
+                        "candidates": candidates,
+                    }),
+                );
+                let mut new_blades = Vec::new();
+                for &ep in &candidates {
+                    if discovery::public_ip(ep.ip())
+                        && !self.advert.udp.iter().any(|a| a.ip() == ep.ip())
+                        && !new_blades.iter().any(|a: &SocketAddr| a.ip() == ep.ip())
+                    {
+                        new_blades.push(ep);
+                    }
+                    if discovery::public_ip(ep.ip())
+                        && !self.local_profile.blades.contains(&ep.ip())
+                        && self.local_profile.blades.len() < 8
+                    {
+                        self.local_profile.blades.push(ep.ip());
+                        self.profile_revision += 1;
+                    }
+                }
+                for blade_ep in new_blades {
+                    let _ = self.add_udp_candidate(blade_ep);
+                }
+                let test_fixture_any = {
+                    #[cfg(test)]
+                    {
+                        self.nat_fixture.is_some()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                let physical_v4 = self.egress_v4();
+                let one_way_ms = self
+                    .peers
+                    .get(&peer)
+                    .map(|p| {
+                        p.relay_one_way_ms(
+                            &self.relay_statuses,
+                            self.config.allow_loopback_candidates,
+                        )
+                    })
+                    .unwrap_or(35);
+                let mut sync_to_send: Option<punch::SyncMessage> = None;
+                let mut extra_fire: Option<(u64, Instant)> = None;
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    if p.needs_direct_upgrade(self.config.transport.as_deref()) {
+                        let rem_sync = p
+                            .remote_plan
+                            .as_ref()
+                            .filter(|r| r.sync_v2)
+                            .map(|r| r.generation);
+                        if let Some(state) =
+                            p.punch.as_mut().filter(|s| s.generation == generation)
+                        {
+                            for &ep in &candidates {
+                                if let Some(existing) = state
+                                    .post_candidates
+                                    .iter_mut()
+                                    .find(|a| a.ip() == ep.ip() && (a.port() & !63) == (ep.port() & !63))
+                                {
+                                    if ep.port() > existing.port() {
+                                        *existing = ep;
+                                    }
+                                } else if state.post_candidates.len() < 20 {
+                                    state.post_candidates.push(ep);
+                                }
+                            }
+                            // Now that `STUN_after` has bracketed the initial 48-socket PBA block,
+                            // expand the remaining birthday sockets (`48..256`) for full random-CGNAT coverage.
+                            if !test_fixture_any
+                                && state.role == punch::PunchRole::SymmetricTarget
+                                && state.sockets.len() < punch::SYMMETRIC_TARGET_SOCKETS
+                            {
+                                let prev_len = state.sockets.len();
+                                let (more_socks, more_permits) = punch::expand_birthday_sockets(
+                                    prev_len,
+                                    punch::SYMMETRIC_TARGET_SOCKETS,
+                                    physical_v4,
+                                    &self.punch_slots,
+                                    &self.event_tx,
+                                    &state.cancel,
+                                );
+                                if !more_socks.is_empty() {
+                                    state.sockets.extend(more_socks);
+                                    state.permits.extend(more_permits);
+                                    state.pending_extra_target_from = Some(prev_len);
+                                    let fire_at = Instant::now() + Duration::from_millis(2);
+                                    extra_fire = Some((generation, fire_at));
+                                }
+                            }
+                            if let Some(rem_gen) = rem_sync {
+                                if !state.post_candidates.is_empty() {
+                                    sync_to_send = Some(punch::SyncMessage {
+                                        generation: rem_gen,
+                                        action: punch::SyncAction::TargetReady,
+                                        fire_after_ms: 5,
+                                        post_candidates: state.post_candidates.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = sync_to_send {
+                    self.send_punch_sync(peer, &msg, one_way_ms).await;
+                }
+                if let Some((my_gen, fire_at)) = extra_fire {
+                    self.schedule_punch_fire(peer, my_gen, fire_at);
+                }
+            }
+            NetworkEvent::PunchFire { peer, generation } => {
+                let matches_gen = self
+                    .peers
+                    .get(&peer)
+                    .and_then(|p| p.punch.as_ref())
+                    .is_some_and(|s| s.generation == generation);
+                if matches_gen {
+                    let mut sync_budget = 256usize;
+                    self.punch_tick(peer, &mut sync_budget).await;
                 }
             }
             NetworkEvent::TcpStun { endpoint } => {
@@ -2045,48 +2857,72 @@ impl Engine<'_> {
                     "tcp_stun_mapping",
                     serde_json::json!({"mapping": endpoint.to_string()}),
                 );
-                if self.local_profile.tcp_public.contains(&endpoint) {
-                    if self.local_profile.tcp_mapping != "endpoint_independent" {
-                        self.local_profile.tcp_mapping = "endpoint_independent".into();
-                        self.local_profile.tcp_step = 0;
-                        self.profile_revision += 1;
-                    }
-                } else if self.local_profile.tcp_public.len() < 8 {
-                    if let Some(&prev) = self
-                        .local_profile
-                        .tcp_public
-                        .last()
-                        .filter(|p| p.ip() == endpoint.ip())
-                    {
-                        let delta = i32::from(endpoint.port()) - i32::from(prev.port());
-                        if delta == 0 {
-                            self.local_profile.tcp_mapping = "endpoint_independent".into();
-                        } else if delta.abs() <= 128 {
-                            self.local_profile.tcp_mapping = "sequential".into();
-                            self.local_profile.tcp_step = delta as i16;
-                        } else {
-                            self.local_profile.tcp_mapping = "destination_dependent".into();
-                        }
-                    }
+                let already_seen = self.local_profile.tcp_public.contains(&endpoint);
+                if !already_seen && self.local_profile.tcp_public.len() < 12 {
                     self.local_profile.tcp_public.push(endpoint);
-                    let v4_ports: Vec<u16> = self
+                }
+                // Isolate IPv4 NAT44 `tcp_mapping` inference from public IPv6 STUN results:
+                // IPv6 has no NAT44 port translation and always repeats `[v6]:local_tcp_port`,
+                // which must never overwrite symmetric IPv4 CGNAT `tcp_mapping` to EIM!
+                if endpoint.is_ipv4() {
+                    let v4_eps: Vec<SocketAddr> = self
                         .local_profile
                         .tcp_public
                         .iter()
+                        .copied()
                         .filter(|a| a.is_ipv4())
-                        .map(|a| a.port())
                         .collect();
-                    if v4_ports.len() >= 3 {
+                    let same_ip_ports: Vec<u16> = v4_eps
+                        .iter()
+                        .filter(|a| a.ip() == endpoint.ip())
+                        .map(SocketAddr::port)
+                        .collect();
+                    let has_distinct_ports_on_any_v4 = v4_eps.iter().any(|a| {
+                        v4_eps
+                            .iter()
+                            .any(|b| a.ip() == b.ip() && a.port() != b.port())
+                    });
+                    let one_to_one_cone_tcp = endpoint.port() == self.tcp_port_local
+                        && (punch::is_cone_mapping(&self.local_profile.mapping)
+                            || self.observed_cone_mapping());
+                    if (already_seen || one_to_one_cone_tcp) && !has_distinct_ports_on_any_v4 {
+                        if self.local_profile.tcp_mapping != "endpoint_independent" {
+                            self.local_profile.tcp_mapping = "endpoint_independent".into();
+                            self.local_profile.tcp_step = 0;
+                            self.profile_revision += 1;
+                        }
+                    } else if same_ip_ports.len() >= 2 && !already_seen {
+                        let prev_port = same_ip_ports[same_ip_ports.len() - 2];
+                        let delta = i32::from(endpoint.port()) - i32::from(prev_port);
+                        if delta == 0 && !has_distinct_ports_on_any_v4 {
+                            self.local_profile.tcp_mapping = "endpoint_independent".into();
+                            self.local_profile.tcp_step = 0;
+                        } else if delta != 0 && delta.abs() <= 128 {
+                            self.local_profile.tcp_mapping = "sequential".into();
+                            self.local_profile.tcp_step = delta as i16;
+                        } else if delta != 0 {
+                            self.local_profile.tcp_mapping = "destination_dependent".into();
+                        }
+                        self.profile_revision += 1;
+                    }
+                    let v4_ports: Vec<u16> = v4_eps.iter().map(SocketAddr::port).collect();
+                    if v4_ports.len() >= 3 && has_distinct_ports_on_any_v4 {
                         let alloc = nat::analyze_port_allocation(&v4_ports, 300);
                         if alloc.step != 0 {
                             self.local_profile.tcp_step = alloc.step;
                             self.local_profile.tcp_mapping = "sequential".into();
                         } else if !alloc.pba_blocks.is_empty() {
                             self.local_profile.tcp_mapping = "pba".into();
+                        } else {
+                            self.local_profile.tcp_mapping = "destination_dependent".into();
                         }
                         self.local_profile.tcp_drift_per_sec = alloc.drift_per_sec;
                         self.local_profile.tcp_pba_blocks = alloc.pba_blocks;
+                        self.profile_revision += 1;
+                    } else if !already_seen {
+                        self.profile_revision += 1;
                     }
+                } else if !already_seen {
                     self.profile_revision += 1;
                 }
                 self.add_tcp_candidate(endpoint)?;
@@ -2242,12 +3078,24 @@ impl Engine<'_> {
         }
         if !self.advert.udp.contains(&address) {
             if self.advert.udp.len() >= 24 {
-                self.advert.udp.remove(8.min(self.advert.udp.len() - 1));
+                // Evict an older entry whose IP has multiple ports before evicting the sole
+                // representative of any distinct public CGNAT blade IP!
+                let dup_idx = (4..self.advert.udp.len()).find(|&i| {
+                    let ip = self.advert.udp[i].ip();
+                    self.advert.udp.iter().filter(|a| a.ip() == ip).count() > 1
+                });
+                let evict_idx = dup_idx.unwrap_or_else(|| 8.min(self.advert.udp.len() - 1));
+                self.advert.udp.remove(evict_idx);
             }
             self.advert.udp.push(address);
             if !self.advert.quic.contains(&address) {
                 if self.advert.quic.len() >= 24 {
-                    self.advert.quic.remove(8.min(self.advert.quic.len() - 1));
+                    let dup_idx = (4..self.advert.quic.len()).find(|&i| {
+                        let ip = self.advert.quic[i].ip();
+                        self.advert.quic.iter().filter(|a| a.ip() == ip).count() > 1
+                    });
+                    let evict_idx = dup_idx.unwrap_or_else(|| 8.min(self.advert.quic.len() - 1));
+                    self.advert.quic.remove(evict_idx);
                 }
                 self.advert.quic.push(address);
             }
@@ -2352,6 +3200,24 @@ impl Engine<'_> {
                     let changed = peer.advert.udp != advert.udp
                         || peer.advert.quic != advert.quic
                         || peer.advert.tcp != advert.tcp;
+                    let mut old_ips: Vec<IpAddr> = peer
+                        .advert
+                        .udp
+                        .iter()
+                        .chain(&peer.advert.tcp)
+                        .map(SocketAddr::ip)
+                        .collect();
+                    old_ips.sort();
+                    old_ips.dedup();
+                    let mut new_ips: Vec<IpAddr> = advert
+                        .udp
+                        .iter()
+                        .chain(&advert.tcp)
+                        .map(SocketAddr::ip)
+                        .collect();
+                    new_ips.sort();
+                    new_ips.dedup();
+                    let ip_set_changed = old_ips != new_ips;
                     peer.advert = advert;
                     if changed {
                         peer.predicted = discovery::profiled_candidates(
@@ -2366,7 +3232,19 @@ impl Engine<'_> {
                             peer.scheduler.locked = false;
                             peer.agreement.failed();
                         }
-                        if peer.session.is_some() {
+                        #[cfg(test)]
+                        let force_restart = self.candidate_override;
+                        #[cfg(not(test))]
+                        let force_restart = false;
+                        // Do not re-trigger aggressive discovery bursts every 20s when a Symmetric
+                        // CGNAT peer merely appends another ephemeral port on the same blade IP set
+                        // while hole-punching is already active (prevents campus conntrack saturation).
+                        if peer.session.is_some()
+                            && (force_restart
+                                || ip_set_changed
+                                || peer.punch.is_none()
+                                || peer.agreement.has_direct_primary())
+                        {
                             peer.restart_discovery();
                         }
                     }
@@ -2428,6 +3306,7 @@ impl Engine<'_> {
                     tcp_punch_round: 0,
                     tcp_punch_rx_round: 0,
                     dead_tcp_targets: HashMap::new(),
+                    direct_established: CancellationToken::new(),
                     witness_sent: HashSet::new(),
                     forward_tokens: 32.0 * 1024.0 * 1024.0,
                     forward_updated: Instant::now(),
@@ -2808,6 +3687,9 @@ impl Engine<'_> {
                 }
                 // Authenticated packets may update the observed endpoint (NAT rebinding).
                 peer.remember_route(route.clone());
+                if route.key().kind.is_direct() {
+                    peer.direct_established.cancel();
+                }
                 let witness_target = match &route {
                     Route::Udp(addr) | Route::PunchedUdp { address: addr, .. }
                         if discovery::public_ip(addr.ip())
@@ -2826,6 +3708,12 @@ impl Engine<'_> {
                     }
                 }
                 if let Some(observed_ep) = witness_target {
+                    let socket_port = match &route {
+                        Route::Udp(_) => self.udp.local_addr()?.port(),
+                        _ => route.key().local_port,
+                    };
+                    self.trace("direct_udp_received", serde_json::json!({"peer": h.source.to_string(),
+                        "endpoint": observed_ep, "local_port": socket_port, "main_socket": matches!(&route, Route::Udp(_))}));
                     let mut w = vec![PEER_WITNESS];
                     w.extend_from_slice(observed_ep.to_string().as_bytes());
                     let _ = self.send_payload(h.source, &w, Some(Route::RelayTcp)).await;
@@ -2943,16 +3831,272 @@ impl Engine<'_> {
                         }
                         let valid =
                             plan.valid(&allowed_udp, self.config.allow_loopback_candidates);
+                        // Immediately accept a dynamic ConeSniper upgrade (`sniper_endpoint` becoming
+                        // `Some(...)` after late `NatReport` / multi-STUN observation) without waiting
+                        // for the 4-second anti-churn cooldown.
+                        let is_sniper_upgrade = plan.sniper_endpoint.is_some()
+                            && p.remote_plan.as_ref().is_some_and(|old| {
+                                old.generation != plan.generation
+                                    && (old.sniper_endpoint != plan.sniper_endpoint
+                                        || old.alternate_sniper_endpoint != plan.alternate_sniper_endpoint)
+                            });
                         let accepts_plan = p.needs_direct_upgrade(self.config.transport.as_deref())
                             && (p.remote_plan.is_none()
-                                || (p.remote_plan.as_ref().is_some_and(|old| old.generation != plan.generation)
+                                || is_sniper_upgrade
+                                || (p
+                                    .remote_plan
+                                    .as_ref()
+                                    .is_some_and(|old| old.generation != plan.generation)
                                     && p.last_plan_rx.elapsed() >= Duration::from_secs(4)));
-                        self.trace("punch_plan_received", serde_json::json!({"peer":h.source.to_string(),"generation":plan.generation.to_string(),"candidates":plan.candidates,"valid":valid,"accepted":accepts_plan}));
+                        self.trace("punch_plan_received", serde_json::json!({"peer":h.source.to_string(),"generation":plan.generation.to_string(),"sniper_endpoint":plan.sniper_endpoint,"sync_v2":plan.sync_v2,"sniper_upgrade":is_sniper_upgrade,"candidates":plan.candidates,"valid":valid,"accepted":accepts_plan}));
                         ensure!(valid, "unadvertised punch target");
-                        let p = self.peers.get_mut(&h.source).unwrap();
                         if accepts_plan {
-                            p.last_plan_rx = Instant::now();
-                            p.remote_plan = Some(plan);
+                            let one_way_ms = self.peers[&h.source]
+                                .relay_one_way_ms(&self.relay_statuses, self.config.allow_loopback_candidates);
+                            let plan_sync_v2 = plan.sync_v2;
+                            let plan_gen = plan.generation;
+                            let has_peer_sniper = plan.sniper_endpoint.is_some();
+                            let mut stage_start_tx: Option<(punch::SyncMessage, u64, Instant)> =
+                                None;
+                            let mut immediate_fire: Option<(u64, Instant)> = None;
+                            {
+                                let p = self.peers.get_mut(&h.source).unwrap();
+                                p.last_plan_rx = Instant::now();
+                                p.remote_plan = Some(plan);
+                                if let Some(state) = &mut p.punch {
+                                    if has_peer_sniper
+                                        && state.sniper_endpoint.is_none()
+                                        && !state.sockets.is_empty()
+                                        && (state.role != punch::PunchRole::SymmetricTarget || is_sniper_upgrade)
+                                    {
+                                        state.role = punch::PunchRole::SymmetricTarget;
+                                        state.pending_target_warmup = true;
+                                        if is_sniper_upgrade {
+                                            state.post_candidates.clear();
+                                            state.post_warmup_sampled = false;
+                                            state.post_expansion_sampled = false;
+                                            state.pending_extra_target_from = None;
+                                        }
+                                        state.feistel_cursor = 0;
+                                        let fire_at = Instant::now() + Duration::from_millis(2);
+                                        state.fire_at = Some(fire_at);
+                                        immediate_fire = Some((state.generation, fire_at));
+                                    } else if has_peer_sniper
+                                        && state.sniper_endpoint.is_some()
+                                        && (!state.sockets.is_empty() || state.use_main_udp_sniper)
+                                    {
+                                        // Both peers are Cone (one or both upgraded late): fire immediately
+                                        // from `my_sniper` to `peer_sniper` for 1-RTT crossing.
+                                        let fire_at = Instant::now() + Duration::from_millis(2);
+                                        state.fire_at = Some(fire_at);
+                                        immediate_fire = Some((state.generation, fire_at));
+                                    } else if plan_sync_v2
+                                        && !state.stage1_synced
+                                        && state.attempts == 0
+                                    {
+                                        if self.identity.id > h.source && state.announced {
+                                            state.stage1_synced = true;
+                                            let margin_ms = 15u32;
+                                            let fire_at = Instant::now()
+                                                + Duration::from_millis(
+                                                    one_way_ms + u64::from(margin_ms),
+                                                );
+                                            state.fire_at = Some(fire_at);
+                                            stage_start_tx = Some((
+                                                punch::SyncMessage {
+                                                    generation: plan_gen,
+                                                    action: punch::SyncAction::StageStart,
+                                                    fire_after_ms: margin_ms,
+                                                    post_candidates: Vec::new(),
+                                                },
+                                                state.generation,
+                                                fire_at,
+                                            ));
+                                        } else if self.identity.id < h.source {
+                                            let hold_until = Instant::now()
+                                                + Duration::from_millis(
+                                                    (one_way_ms * 2 + 75).min(240),
+                                                );
+                                            state.fire_at = Some(hold_until);
+                                            immediate_fire = Some((state.generation, hold_until));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((msg, my_gen, fire_at)) = stage_start_tx {
+                                self.send_punch_sync(h.source, &msg, one_way_ms).await;
+                                self.schedule_punch_fire(h.source, my_gen, fire_at);
+                            } else if let Some((my_gen, fire_at)) = immediate_fire {
+                                self.schedule_punch_fire(h.source, my_gen, fire_at);
+                            }
+                        }
+                    }
+                    PUNCH_SYNC => {
+                        ensure!(payload.len() <= 2048, "oversized punch sync");
+                        let sync_msg: punch::SyncMessage = serde_json::from_slice(&payload[1..])?;
+                        self.trace(
+                            "punch_sync_rx",
+                            serde_json::json!({
+                                "peer": h.source.to_string(),
+                                "generation": sync_msg.generation.to_string(),
+                                "action": sync_msg.action,
+                                "fire_after_ms": sync_msg.fire_after_ms,
+                                "post_candidates": sync_msg.post_candidates,
+                            }),
+                        );
+                        let test_fixture_any = {
+                            #[cfg(test)]
+                            {
+                                self.nat_fixture.is_some()
+                            }
+                            #[cfg(not(test))]
+                            {
+                                false
+                            }
+                        };
+                        let allow_lo = self.config.allow_loopback_candidates;
+                        let physical_v4 = self.egress_v4();
+                        let mut schedule_wakeup: Option<(u64, Instant)> = None;
+                        if let Some(p) = self.peers.get_mut(&h.source) {
+                            if p.needs_direct_upgrade(self.config.transport.as_deref()) {
+                                let peer_sniper =
+                                    p.remote_plan.as_ref().and_then(|r| r.sniper_endpoint);
+                                let rem_candidates: Vec<SocketAddr> = p
+                                    .remote_plan
+                                    .as_ref()
+                                    .map(|r| r.candidates.clone())
+                                    .unwrap_or_default();
+                                let mut peer_public_ips: Vec<IpAddr> = Vec::new();
+                                for a in rem_candidates.iter().chain(&p.advert.udp) {
+                                    let ok_ip = a.is_ipv4()
+                                        && (discovery::public_ip(a.ip())
+                                            || (allow_lo && a.ip().is_loopback())
+                                            || test_fixture_any);
+                                    if ok_ip && !peer_public_ips.contains(&a.ip()) {
+                                        peer_public_ips.push(a.ip());
+                                    }
+                                }
+                                let remote_prof = p.remote_profile.clone();
+                                if let Some(state) = p.punch.as_mut().filter(|s| s.generation == sync_msg.generation) {
+                                    let wait_ms = u64::from(sync_msg.fire_after_ms).min(180);
+                                    let fire_at = Instant::now() + Duration::from_millis(wait_ms);
+                                    match sync_msg.action {
+                                        punch::SyncAction::StageStart => {
+                                            state.stage1_synced = true;
+                                            state.fire_at = Some(fire_at);
+                                            schedule_wakeup = Some((state.generation, fire_at));
+                                        }
+                                        punch::SyncAction::TargetReady => {
+                                            state.target_ready_rx = true;
+                                            state.target_wait_until = None;
+                                            // Validate post-warmup PBA sentinel endpoints (`STUN_after`):
+                                            // accept exact advertised blade IPs or sibling blades in the
+                                            // exact same public IPv4 `/24` CGNAT pool (e.g. `116.162.236.0/24`).
+                                            for &ep in sync_msg.post_candidates.iter().take(20) {
+                                                let ok_ep = ep.is_ipv4()
+                                                    && ep.port() >= punch::EPHEMERAL_BASE
+                                                    && (discovery::public_ip(ep.ip())
+                                                        || (allow_lo && ep.ip().is_loopback())
+                                                        || test_fixture_any)
+                                                    && peer_public_ips.iter().any(|&known| {
+                                                        known == ep.ip()
+                                                            || (discovery::public_ip(known)
+                                                                && discovery::public_ip(ep.ip())
+                                                                && match (known, ep.ip()) {
+                                                                    (
+                                                                        IpAddr::V4(a),
+                                                                        IpAddr::V4(b),
+                                                                    ) => {
+                                                                        a.octets()[..3]
+                                                                            == b.octets()[..3]
+                                                                    }
+                                                                    _ => false,
+                                                                })
+                                                    });
+                                                if ok_ep {
+                                                    if !peer_public_ips.contains(&ep.ip()) {
+                                                        peer_public_ips.push(ep.ip());
+                                                    }
+                                                    if let Some(existing) = state
+                                                        .post_candidates
+                                                        .iter_mut()
+                                                        .find(|a| {
+                                                            a.ip() == ep.ip()
+                                                                && (a.port() & !63)
+                                                                    == (ep.port() & !63)
+                                                        })
+                                                    {
+                                                        if ep.port() > existing.port() {
+                                                            *existing = ep;
+                                                        }
+                                                    } else if state.post_candidates.len() < 20 {
+                                                        state.post_candidates.push(ep);
+                                                    }
+                                                }
+                                            }
+                                            if state.sniper_endpoint.is_some()
+                                                && peer_sniper.is_none()
+                                                && (!state.sockets.is_empty()
+                                                    || state.use_main_udp_sniper)
+                                            {
+                                                state.birthday_expanded = true;
+                                                state.role = punch::PunchRole::ConeSniper;
+                                                state.attempts = state.attempts.max(96);
+                                                // Rebuild the post-TargetReady PBA bullseye queue across all
+                                                // reported blades/cores, skipping ports already probed in an
+                                                // earlier `TargetReady` wave so `STUN_after_2` blocks fire immediately!
+                                                let mut rebuilt = punch::sniper_priority_targets(
+                                                    &rem_candidates,
+                                                    &state.post_candidates,
+                                                    remote_prof.as_ref(),
+                                                    &peer_public_ips,
+                                                    1792,
+                                                );
+                                                rebuilt
+                                                    .retain(|ep| !state.probed_priority.contains(ep));
+                                                state.priority_targets = rebuilt;
+                                                state.priority_cursor = 0;
+                                            }
+                                            state.fire_at = Some(fire_at);
+                                            schedule_wakeup = Some((state.generation, fire_at));
+                                        }
+                                        punch::SyncAction::Stage4Start => {
+                                            if !state.birthday_expanded
+                                                && state.sniper_endpoint.is_none()
+                                                && peer_sniper.is_none()
+                                                && !state.sockets.is_empty()
+                                            {
+                                                state.birthday_expanded = true;
+                                                state.role = punch::PunchRole::DualSymmetric;
+                                                state.attempts = state.attempts.max(2048);
+                                                if !test_fixture_any {
+                                                    let (more_socks, more_permits) =
+                                                        punch::expand_birthday_sockets(
+                                                            state.sockets.len(),
+                                                            punch::BIRTHDAY_SOCKETS_PER_PEER,
+                                                            physical_v4,
+                                                            &self.punch_slots,
+                                                            &self.event_tx,
+                                                            &state.cancel,
+                                                        );
+                                                    state.sockets.extend(more_socks);
+                                                    state.permits.extend(more_permits);
+                                                }
+                                            }
+                                            if !state.stage4_synced {
+                                                state.stage4_synced = true;
+                                                state.feistel_cursor = 0;
+                                                state.fire_at = Some(fire_at);
+                                                schedule_wakeup =
+                                                    Some((state.generation, fire_at));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((my_gen, fire_at)) = schedule_wakeup {
+                            self.schedule_punch_fire(h.source, my_gen, fire_at);
                         }
                     }
                     NAT_PROFILE_MSG => {
@@ -3074,10 +4218,11 @@ impl Engine<'_> {
                             let peer_id = h.source;
                             let events = self.event_tx.clone();
                             let cancel = self.cancel.clone();
+                            let (phys_v4, phys_if) = self.egress_v4_for(target_tcp);
                             tokio::spawn(async move {
                                 if let Ok(Ok(stream)) = tokio::time::timeout(
                                     Duration::from_millis(1200),
-                                    tokio::net::TcpStream::connect(target_tcp),
+                                    net_env::connect_tcp_direct(target_tcp, phys_v4, phys_if),
                                 )
                                 .await
                                 {
@@ -3121,11 +4266,22 @@ impl Engine<'_> {
                                     "round": sync.round,
                                     "stable_endpoint": sync.stable_endpoint,
                                     "role_hint": sync.role_hint,
+                                    "fire_after_ms": sync.fire_after_ms,
+                                    "sync_ack": sync.sync_ack,
                                     "candidates": sync.candidates,
                                 }),
                             );
                             let allow_lo = self.config.allow_loopback_candidates;
+                            let has_global_v6 = self
+                                .local_env
+                                .local_ips
+                                .iter()
+                                .any(|ip| ip.is_ipv6() && discovery::public_ip(*ip));
+                            let one_way_ms = self.peers[&h.source]
+                                .relay_one_way_ms(&self.relay_statuses, allow_lo);
                             let p = self.peers.get_mut(&h.source).unwrap();
+                            let suppressed_targets = p.active_suppressed_tcp();
+                            let direct_established = p.direct_established.clone();
                             let mut allowed_peer_ips: Vec<IpAddr> = p
                                 .advert
                                 .tcp
@@ -3144,6 +4300,7 @@ impl Engine<'_> {
                             }
                             let is_valid_peer_ep = |a: &SocketAddr| {
                                 a.port() >= 1024
+                                    && (has_global_v6 || a.is_ipv4() || !discovery::public_ip(a.ip()))
                                     && (discovery::public_ip(a.ip())
                                         || (allow_lo && a.ip().is_loopback()))
                                     && allowed_peer_ips.contains(&a.ip())
@@ -3166,49 +4323,51 @@ impl Engine<'_> {
                             }
                             let peer_stable = sync
                                 .stable_endpoint
-                                .filter(is_valid_peer_ep)
+                                .filter(|a| is_valid_peer_ep(a) && !suppressed_targets.contains(a))
                                 .or_else(|| {
                                     p.remote_profile
                                         .as_ref()
                                         .and_then(|rp| rp.upnp_tcp)
-                                        .filter(is_valid_peer_ep)
+                                        .filter(|a| {
+                                            is_valid_peer_ep(a) && !suppressed_targets.contains(a)
+                                        })
                                 })
                                 .or_else(|| {
                                     p.remote_profile
                                         .as_ref()
                                         .filter(|rp| rp.tcp_mapping == "endpoint_independent")
-                                        .and_then(|_| valid_tcp.first().copied())
+                                        .and_then(|_| {
+                                            valid_tcp
+                                                .iter()
+                                                .copied()
+                                                .find(|a| {
+                                                    a.is_ipv4() && !suppressed_targets.contains(a)
+                                                })
+                                        })
                                 });
                             let is_initiator = self.identity.id < h.source;
-                            let targets = tcp_punch::expand_tcp_targets_with_profile(
+                            let mut targets = tcp_punch::expand_tcp_targets_filtered(
                                 &valid_tcp,
                                 p.remote_profile.as_ref(),
                                 is_initiator,
                                 36,
+                                Some(&suppressed_targets),
                             );
-                            let local_v4 = self.local_env.physical_v4.first().copied();
+                            if targets.is_empty() && !valid_tcp.is_empty() {
+                                targets = tcp_punch::expand_tcp_targets_with_profile(
+                                    &valid_tcp,
+                                    p.remote_profile.as_ref(),
+                                    is_initiator,
+                                    36,
+                                );
+                            }
+                            let local_v4 = self.egress_v4();
                             let local_v6 = self.local_env.local_ips.iter().find_map(|ip| match ip {
                                 IpAddr::V6(v6) => Some(*v6),
                                 _ => None,
                             });
-                            let reply_candidates = if !self.local_profile.tcp_public.is_empty() {
-                                self.local_profile.tcp_public.clone()
-                            } else {
-                                self.advert
-                                    .tcp
-                                    .iter()
-                                    .copied()
-                                    .filter(|a| {
-                                        discovery::public_ip(a.ip())
-                                            || (allow_lo && a.ip().is_loopback())
-                                    })
-                                    .collect()
-                            };
-                            let my_stable = self.local_profile.upnp_tcp.or_else(|| {
-                                (self.local_profile.tcp_mapping == "endpoint_independent")
-                                    .then(|| reply_candidates.first().copied())
-                                    .flatten()
-                            });
+                            let (reply_candidates, my_stable) =
+                                self.effective_local_tcp_candidates(allow_lo);
                             let role = if my_stable.is_some() && peer_stable.is_none() {
                                 tcp_punch::TcpPunchRole::ConeOpener
                             } else if my_stable.is_none() && peer_stable.is_some() {
@@ -3216,19 +4375,43 @@ impl Engine<'_> {
                             } else {
                                 tcp_punch::TcpPunchRole::Simultaneous
                             };
+                            let use_low_ttl = !allow_lo;
+                            let resp_fire_after_ms: u32 = if use_low_ttl { 45 } else { 15 };
                             if self.identity.id > h.source {
                                 let reply_sync = tcp_punch::TcpPunchSync {
                                     round: sync.round,
                                     candidates: reply_candidates,
                                     stable_endpoint: my_stable,
                                     role_hint: role,
+                                    fire_after_ms: resp_fire_after_ms,
+                                    sync_ack: true,
                                 };
+                                self.trace(
+                                    "tcp_punch_sync_tx",
+                                    serde_json::json!({
+                                        "peer": h.source.to_string(),
+                                        "round": sync.round,
+                                        "stable_endpoint": my_stable,
+                                        "one_way_ms": one_way_ms,
+                                        "fire_after_ms": resp_fire_after_ms,
+                                        "sync_ack": true,
+                                    }),
+                                );
                                 let mut msg = vec![TCP_PUNCH_SYNC];
                                 msg.extend_from_slice(&serde_json::to_vec(&reply_sync)?);
                                 let _ = self
                                     .send_payload(h.source, &msg, Some(Route::RelayTcp))
                                     .await;
                             }
+                            let initial_delay = if !is_initiator {
+                                // Responder accounts for `one_way_ms` relay transit of `reply_sync`
+                                // plus `resp_fire_after_ms` pre-fire budget so both peers hit `fire_at` together!
+                                Duration::from_millis(one_way_ms + u64::from(resp_fire_after_ms))
+                            } else if sync.sync_ack || sync.fire_after_ms > 0 {
+                                Duration::from_millis(u64::from(sync.fire_after_ms).clamp(5, 250))
+                            } else {
+                                Duration::from_millis(10)
+                            };
                             if !targets.is_empty() || peer_stable.is_some() {
                                 tcp_punch::spawn_tcp_punch(
                                     tcp_punch::TcpPunchParams {
@@ -3239,13 +4422,11 @@ impl Engine<'_> {
                                         role,
                                         peer_stable,
                                         targets,
-                                        initial_delay: Duration::from_millis(if is_initiator {
-                                            10
-                                        } else {
-                                            30
-                                        }),
-                                        use_low_ttl: !self.config.allow_loopback_candidates,
+                                        suppressed_targets,
+                                        initial_delay,
+                                        use_low_ttl,
                                         double_nat: self.local_profile.double_nat,
+                                        direct_established,
                                     },
                                     self.event_tx.clone(),
                                     self.cancel.clone(),
@@ -4374,16 +5555,26 @@ impl Engine<'_> {
             self.launch_stun();
             self.launch_nat_detection();
             self.launch_tcp_stun();
+        } else if self.tick == 22
+            && self.local_profile.tcp_public.is_empty()
+            && !self.peers.is_empty()
+        {
+            self.launch_tcp_stun();
         }
         if self.tick % 10 == 0 {
             self.refresh_peer_relays()?;
         }
         if self.tick % 25 == 0 {
-            let mut current = local_ips(self.config);
+            let refreshed_env = net_env::discover_local_endpoints(
+                self.config.ip.cidr,
+                self.config.allow_loopback_candidates,
+            );
+            let mut current = refreshed_env.local_ips.clone();
             current.sort();
             let mut previous = self.local_addresses.clone();
             previous.sort();
             if current != previous {
+                self.local_env = refreshed_env;
                 self.local_addresses = current.clone();
                 let udp_port = self.udp.local_addr()?.port();
                 let tcp_port = self.advert.tcp.first().map(|a| a.port()).unwrap_or(0);
@@ -4645,7 +5836,13 @@ impl Engine<'_> {
             if bg_escalating && peer.last_bg_refresh.elapsed() >= Duration::from_secs(20) {
                 peer.last_bg_refresh = Instant::now();
                 if !has_direct {
-                    self.launch_stun();
+                    // Avoid churning `Control::Advertise` every 20s on Symmetric CGNAT once
+                    // dedicated hole-punching is already active (`observed` already populated).
+                    if self.observed.is_empty()
+                        || punch::is_cone_mapping(&self.local_profile.mapping)
+                    {
+                        self.launch_stun();
+                    }
                     self.launch_tcp_stun();
                 }
             }
@@ -4682,10 +5879,11 @@ impl Engine<'_> {
                     fallback_ips.push(a.ip());
                 }
             }
-            let known_cone = punch::is_cone_mapping(&self.local_profile.mapping);
-            let relay_stun_fallback = self
-                .relay_udp
-                .filter(|u| u.is_ipv4() && discovery::public_ip(u.ip()));
+            let known_cone = punch::is_cone_mapping(&self.local_profile.mapping)
+                || self.observed_cone_mapping();
+            let selected_punch_servers = self.select_punch_stun_servers(known_cone);
+            let preferred_wan = self.preferred_wan_ip();
+            let egress_v4 = self.egress_v4();
             let peer = self.peers.get_mut(&id).unwrap();
             if peer.punch.is_none()
                 && !has_direct
@@ -4697,32 +5895,19 @@ impl Engine<'_> {
                     .any(|a| a.is_ipv4() && discovery::public_ip(a.ip()))
                 && self.config.transport.as_deref().is_none_or(|p| p == "udp")
             {
-                let mut servers: Vec<SocketAddr> = self
-                    .observed
-                    .keys()
-                    .filter_map(|s| s.parse().ok())
-                    .filter(|a: &SocketAddr| a.is_ipv4())
-                    .collect();
-                servers.sort();
-                servers.truncate(2);
-                if servers.len() < 2 {
-                    if let Some(ru) = relay_stun_fallback {
-                        if !servers.contains(&ru) {
-                            servers.push(ru);
-                        }
-                    }
-                }
+                let servers = selected_punch_servers;
                 if !servers.is_empty() || !fallback_ips.is_empty() {
                     let generation = rand::random();
-                    self.log.lock().unwrap().record("punch_started", serde_json::json!({"peer":id.to_string(),"generation":format!("{generation}"),"servers":servers,"fallback_ips":fallback_ips}));
+                    self.log.lock().unwrap().record("punch_started", serde_json::json!({"peer":id.to_string(),"generation":format!("{generation}"),"servers":servers,"fallback_ips":fallback_ips,"preferred_wan":preferred_wan}));
                     let cancel = self.cancel.child_token();
                     punch::start(
                         id,
                         generation,
                         servers,
                         fallback_ips,
+                        preferred_wan,
                         known_cone,
-                        self.local_env.physical_v4.first().copied(),
+                        egress_v4,
                         self.event_tx.clone(),
                         self.punch_slots.clone(),
                         cancel.clone(),
@@ -4732,6 +5917,17 @@ impl Engine<'_> {
                         sockets: Vec::new(),
                         candidates: Vec::new(),
                         sniper_endpoint: None,
+                        alternate_sniper_endpoint: None,
+                        stun_verified: false,
+                        use_main_udp_sniper: false,
+                        post_candidates: Vec::new(),
+                        priority_targets: Vec::new(),
+                        probed_priority: HashSet::new(),
+                        priority_cursor: 0,
+                        sniper_probes_sent: 0,
+                        post_warmup_sampled: false,
+                        post_expansion_sampled: false,
+                        pending_extra_target_from: None,
                         role: punch::PunchRole::Standard,
                         permits: Vec::new(),
                         cancel,
@@ -4740,6 +5936,12 @@ impl Engine<'_> {
                         birthday_expanded: false,
                         feistel_cursor: 0,
                         feistel_seed: rand::random(),
+                        fire_at: None,
+                        stage1_synced: false,
+                        target_ready_rx: false,
+                        target_wait_until: None,
+                        pending_target_warmup: false,
+                        stage4_synced: false,
                     });
                     if !peer.discovery_done {
                         peer.discovery_until = Instant::now() + Duration::from_secs(36);
@@ -4747,6 +5949,7 @@ impl Engine<'_> {
                 }
             }
             // Initiate coordinated public TCP traversal (ConeOpener/SymmetricDialer/Simultaneous) when UDP has not yet converged.
+            let (my_tcp_cands, my_tcp_stable) = self.effective_local_tcp_candidates(false);
             let peer = self.peers.get_mut(&id).unwrap();
             let peer_has_public_tcp = peer.advert.tcp.iter().any(|a| discovery::public_ip(a.ip()))
                 || peer
@@ -4758,26 +5961,13 @@ impl Engine<'_> {
                 && peer.discovered.elapsed() >= Duration::from_secs(5)
                 && peer.last_tcp_punch.elapsed() >= Duration::from_secs(14)
                 && self.config.transport.as_deref().is_none_or(|t| t == "tcp")
-                && (peer_has_public_tcp || !self.local_profile.tcp_public.is_empty())
+                && (peer_has_public_tcp || !my_tcp_cands.is_empty())
             {
                 peer.last_tcp_punch = Instant::now();
                 peer.tcp_punch_round += 1;
-                let my_tcp = if !self.local_profile.tcp_public.is_empty() {
-                    self.local_profile.tcp_public.clone()
-                } else {
-                    self.advert
-                        .tcp
-                        .iter()
-                        .copied()
-                        .filter(|a| discovery::public_ip(a.ip()))
-                        .collect()
-                };
+                let my_tcp = my_tcp_cands;
                 if !my_tcp.is_empty() || peer_has_public_tcp {
-                    let my_stable = self.local_profile.upnp_tcp.or_else(|| {
-                        (self.local_profile.tcp_mapping == "endpoint_independent")
-                            .then(|| my_tcp.first().copied())
-                            .flatten()
-                    });
+                    let my_stable = my_tcp_stable;
                     let round = peer.tcp_punch_round;
                     self.trace(
                         "tcp_punch_sync_tx",
@@ -4785,6 +5975,7 @@ impl Engine<'_> {
                             "peer": id.to_string(),
                             "round": round,
                             "stable_endpoint": my_stable,
+                            "sync_ack": false,
                             "candidates": my_tcp,
                         }),
                     );
@@ -4797,6 +5988,8 @@ impl Engine<'_> {
                         } else {
                             tcp_punch::TcpPunchRole::Simultaneous
                         },
+                        fire_after_ms: 0,
+                        sync_ack: false,
                     };
                     let mut msg = vec![TCP_PUNCH_SYNC];
                     msg.extend_from_slice(&serde_json::to_vec(&sync)?);
@@ -4814,21 +6007,59 @@ impl Engine<'_> {
             let peer = self.peers.get_mut(&id).unwrap();
             let plan = peer
                 .punch
-                .as_mut()
+                .as_ref()
                 .filter(|s| !s.announced && !s.candidates.is_empty())
-                .map(|s| {
-                    s.announced = true;
-                    punch::Plan {
+                .map(|s| punch::Plan {
                         generation: s.generation,
                         candidates: s.candidates.clone(),
                         sniper_endpoint: s.sniper_endpoint,
-                    }
+                        alternate_sniper_endpoint: s.alternate_sniper_endpoint,
+                        sync_v2: true,
                 });
             if let Some(plan) = plan {
                 let mut payload = vec![PUNCH_PLAN];
                 payload.extend_from_slice(&serde_json::to_vec(&plan)?);
                 let result = self.send_payload(id, &payload, Some(Route::RelayTcp)).await;
-                self.trace("punch_plan_sent", serde_json::json!({"peer":id.to_string(),"generation":plan.generation.to_string(),"candidate_count":plan.candidates.len(),"sniper_endpoint":plan.sniper_endpoint,"sent":result.is_ok(),"error":result.err().map(|e|e.to_string())}));
+                let sent = result.is_ok();
+                self.trace("punch_plan_sent", serde_json::json!({"peer":id.to_string(),"generation":plan.generation.to_string(),"candidate_count":plan.candidates.len(),"sniper_endpoint":plan.sniper_endpoint,"alternate_sniper_endpoint":plan.alternate_sniper_endpoint,"sync_v2":plan.sync_v2,"sent":sent,"error":result.err().map(|e|e.to_string())}));
+                if !sent { continue }
+                if let Some(state) = self.peers.get_mut(&id).and_then(|p| p.punch.as_mut()) {
+                    state.announced = true;
+                }
+                // If Responder announces its plan after Initiator's plan already arrived, issue
+                // `StageStart` right away so both peers launch Stage 1-3 in lockstep.
+                let one_way_ms = self.peers[&id]
+                    .relay_one_way_ms(&self.relay_statuses, self.config.allow_loopback_candidates);
+                let mut stage_start_tx: Option<(punch::SyncMessage, u64, Instant)> = None;
+                if self.identity.id > id {
+                    let p = self.peers.get_mut(&id).unwrap();
+                    if let Some(rem) = p.remote_plan.as_ref().filter(|r| r.sync_v2) {
+                        let rem_gen = rem.generation;
+                        if let Some(state) =
+                            p.punch.as_mut().filter(|s| !s.stage1_synced && s.attempts == 0)
+                        {
+                            state.stage1_synced = true;
+                            let margin_ms = 15u32;
+                            let fire_at = Instant::now()
+                                + Duration::from_millis(one_way_ms + u64::from(margin_ms));
+                            state.fire_at = Some(fire_at);
+                            stage_start_tx = Some((
+                                punch::SyncMessage {
+                                    generation: rem_gen,
+                                    action: punch::SyncAction::StageStart,
+                                    fire_after_ms: margin_ms,
+                                    post_candidates: Vec::new(),
+                                },
+                                state.generation,
+                                fire_at,
+                            ));
+                        }
+                    }
+                }
+                if let Some((msg, my_gen, fire_at)) = stage_start_tx {
+                    self.send_punch_sync(id, &msg, one_way_ms).await;
+                    self.schedule_punch_fire(id, my_gen, fire_at);
+                }
             }
             self.punch_tick(id, &mut punch_budget).await;
             let peer = self.peers.get_mut(&id).unwrap();
@@ -4972,10 +6203,7 @@ impl Engine<'_> {
             .local_ips
             .iter()
             .any(|ip| ip.is_ipv6() && discovery::public_ip(*ip));
-        let mut quic: Vec<SocketAddr> = discovery::ordered_candidates(&advert.quic)
-            .into_iter()
-            .filter(|a| has_global_v6 || !a.is_ipv6() || !discovery::public_ip(a.ip()))
-            .collect();
+        let mut quic = discovery::ordered_candidates(&advert.quic, has_global_v6);
         if !quic.is_empty() {
             let offset = cursor % quic.len();
             quic.rotate_left(offset);
@@ -5005,9 +6233,8 @@ impl Engine<'_> {
         }
         let now_inst = Instant::now();
         let peer_ref = &self.peers[&advert.id];
-        let mut tcp: Vec<SocketAddr> = discovery::ordered_candidates(&advert.tcp)
+        let mut tcp: Vec<SocketAddr> = discovery::ordered_candidates(&advert.tcp, has_global_v6)
             .into_iter()
-            .filter(|a| has_global_v6 || !a.is_ipv6() || !discovery::public_ip(a.ip()))
             .filter(|a| {
                 peer_ref
                     .dead_tcp_targets
@@ -5032,12 +6259,13 @@ impl Engine<'_> {
                 break;
             };
             let address = *address;
+            let (phys_v4, phys_if) = self.egress_v4_for(address);
             let events = self.event_tx.clone();
             let cancel = self.cancel.clone();
             let peer = advert.id;
             tokio::spawn(async move {
                 let _slot = slot;
-                tokio::select! {_=cancel.cancelled()=>{},result=tokio::time::timeout(Duration::from_secs(3),TcpStream::connect(address))=>match result {Ok(Ok(stream))=>{if let Ok(route)=transport::spawn_tcp(stream,events.clone(),cancel.clone()){let _=events.send(NetworkEvent::RouteReady{peer,route}).await;}},other=>if log_failures {let _=events.send(NetworkEvent::Diagnostic{kind:"tcp_dial_failed".into(),detail:serde_json::json!({"peer":peer.to_string(),"endpoint":address.to_string(),"error":format!("{other:?}")})}).await;}}}
+                tokio::select! {_=cancel.cancelled()=>{},result=tokio::time::timeout(Duration::from_secs(3),net_env::connect_tcp_direct(address,phys_v4,phys_if))=>match result {Ok(Ok(stream))=>{if let Ok(route)=transport::spawn_tcp(stream,events.clone(),cancel.clone()){let _=events.send(NetworkEvent::RouteReady{peer,route}).await;}},other=>if log_failures {let _=events.send(NetworkEvent::Diagnostic{kind:"tcp_dial_failed".into(),detail:serde_json::json!({"peer":peer.to_string(),"endpoint":address.to_string(),"error":format!("{other:?}")})}).await;}}}
             });
         }
     }
@@ -5113,7 +6341,7 @@ impl Engine<'_> {
         if self.config.allow_loopback_candidates {
             return;
         }
-        let local_v4 = self.local_env.physical_v4.first().copied();
+        let local_v4 = self.egress_v4();
         let local_v6 = self.local_env.local_ips.iter().find_map(|ip| match ip {
             IpAddr::V6(v6) => Some(*v6),
             _ => None,
@@ -5133,8 +6361,13 @@ impl Engine<'_> {
         }
         self.last_stun = Instant::now();
         self.stun_pending.lock().unwrap().clear();
-        let physical_v4 = self.local_env.physical_v4.first().copied();
+        #[cfg(test)]
+        let skip_external_stun = self.config.allow_loopback_candidates;
+        #[cfg(not(test))]
+        let skip_external_stun = false;
+        let physical_v4 = self.egress_v4();
         let secondary = self.secondary_udp.clone();
+        if !skip_external_stun {
         for hostname in discovery::STUN_SERVERS {
             let udp = self.udp.clone();
             let pending = self.stun_pending.clone();
@@ -5209,6 +6442,7 @@ impl Engine<'_> {
                 tokio::select! {_=cancel.cancelled()=>{},_=task=>{}}
             });
         }
+        }
         if let Some(relay_srv) = self
             .relay_udp
             .filter(|a| a.is_ipv4() && discovery::public_ip(a.ip()))
@@ -5236,12 +6470,313 @@ impl Engine<'_> {
         }
     }
     fn launch_nat_detection(&self) {
+        #[cfg(test)]
+        if self.config.allow_loopback_candidates {
+            return;
+        }
         let events = self.event_tx.clone();
         let cancel = self.cancel.clone();
-        let physical_v4 = self.local_env.physical_v4.first().copied();
+        let physical_v4 = self.egress_v4();
         tokio::spawn(async move {
             tokio::select! { _=cancel.cancelled()=>{}, report=nat::detect_with_physical(physical_v4)=>{let _=events.send(NetworkEvent::NatReport(report)).await;} }
         });
+    }
+    /// Collects `(server_addr, mapped_addr)` pairs from `self.observed`, mapping `"native-relay"`
+    /// to `self.relay_udp` so our active UDP relay's observed endpoint participates in Dual-WAN
+    /// majority voting and Cone verification even before external `:3478` STUN servers respond.
+    fn observed_server_pairs(&self, allow_lo: bool) -> Vec<(SocketAddr, SocketAddr)> {
+        let relay_srv = self.relay_udp.filter(|u| {
+            u.is_ipv4() && (discovery::public_ip(u.ip()) || (allow_lo && u.ip().is_loopback()))
+        });
+        let mut by_srv: HashMap<IpAddr, (SocketAddr, SocketAddr)> = HashMap::new();
+        for (key, &mapped) in &self.observed {
+            let valid_mapped = mapped.is_ipv4()
+                && (discovery::public_ip(mapped.ip()) || (allow_lo && mapped.ip().is_loopback()))
+                && mapped.port() >= punch::EPHEMERAL_BASE;
+            if !valid_mapped {
+                continue;
+            }
+            if let Ok(srv) = key.parse::<SocketAddr>() {
+                if srv.is_ipv4()
+                    && (discovery::public_ip(srv.ip()) || (allow_lo && srv.ip().is_loopback()))
+                {
+                    by_srv.insert(srv.ip(), (srv, mapped));
+                }
+            } else if key == "native-relay" {
+                if let Some(ru) = relay_srv {
+                    by_srv.entry(ru.ip()).or_insert((ru, mapped));
+                }
+            }
+        }
+        by_srv.into_values().collect()
+    }
+    /// Empirically checks whether `>= 2` distinct public IPv4 STUN server IPs observed our
+    /// main UDP socket at the exact same public `IP:Port` (`>= 66%` majority for multi-blade
+    /// `quasi_cone` campus NATs), allowing ConeSniper activation even before `NatReport` finishes.
+    fn observed_cone_mapping(&self) -> bool {
+        let pairs = self.observed_server_pairs(false);
+        if pairs.len() < 2 {
+            return false;
+        }
+        let mut counts: HashMap<SocketAddr, usize> = HashMap::new();
+        for (_, mapped) in &pairs {
+            *counts.entry(*mapped).or_default() += 1;
+        }
+        let top = counts.values().copied().max().unwrap_or(0);
+        top >= 2 && top * 3 >= pairs.len() * 2
+    }
+    /// Ranks STUN servers so our own 0%-loss relay (`relay_udp`) is always Tier 0 and domestic /
+    /// low-latency APAC STUN servers are preferred ahead of high-loss overseas endpoints (`46.x`,
+    /// `52.x`, `74.125.x`, `162.159.x`).
+    fn stun_server_tier(srv: SocketAddr, relay_udp: Option<SocketAddr>) -> u8 {
+        if Some(srv) == relay_udp {
+            return 0;
+        }
+        let IpAddr::V4(v4) = srv.ip() else {
+            return 3;
+        };
+        let o = v4.octets();
+        let is_overseas_high_loss = matches!(
+            o[0],
+            34 | 35 | 46 | 52 | 54 | 64 | 108 | 142 | 162 | 172 | 173
+        ) || (o[0] == 74 && o[1] == 125);
+        if is_overseas_high_loss {
+            return 3;
+        }
+        let is_domestic_fast = matches!(
+            o[0],
+            36 | 39 | 42 | 58..=61 | 101 | 106 | 111..=125 | 140 | 175 | 180 | 182 | 183 | 218 | 220..=223
+        );
+        if is_domestic_fast { 1 } else { 2 }
+    }
+    /// Returns `self.udp`'s empirically verified public IPv4 Endpoint-Independent Mapping (`IP:Port`)
+    /// when `>= 2` distinct STUN servers (with `>= 66%` majority, preferring `relay_observed_ip`)
+    /// observed the exact same public `IP:Port` on `self.udp`.
+    fn main_udp_cone_mapping(&self) -> Option<MainUdpMapping> {
+        let allow_lo = {
+            #[cfg(test)]
+            {
+                self.config.allow_loopback_candidates
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let pairs = self.observed_server_pairs(allow_lo);
+        if pairs.is_empty() {
+            return None;
+        }
+        let pref_wan = self.preferred_wan_ip();
+        let mut counts: HashMap<SocketAddr, usize> = HashMap::new();
+        for &(_, mapped) in &pairs {
+            *counts.entry(mapped).or_default() += 1;
+        }
+        let rank = |(ep, count): &(&SocketAddr, &usize)| (**count, Some(ep.ip()) == pref_wan, std::cmp::Reverse(**ep));
+        let (&primary, &top) = counts.iter().max_by_key(rank)?;
+        let total = pairs.len();
+        let corroborated = top >= 2 && top * 3 >= total * 2;
+        let single = total == 1 && punch::is_cone_mapping(&self.local_profile.mapping)
+            && pref_wan.is_none_or(|wan| primary.ip() == wan);
+        if !corroborated && !single {
+            return None;
+        }
+        // A policy-routed second WAN may be the route to the peer. Only advertise its
+        // exact measured mapping if all observers of that WAN agree on the port.
+        let alternate = counts.iter().filter(|(ep, _)| ep.ip() != primary.ip()
+            && !counts.keys().any(|other| other.ip() == ep.ip() && other != *ep))
+            .max_by_key(rank).map(|(&ep, _)| ep);
+        Some(MainUdpMapping { primary, alternate, corroborated })
+    }
+    /// Selects STUN servers for auxiliary socket hole-punching (`punch::start` & `sample_post_warmup_blades`):
+    /// - Always puts `self.relay_udp` FIRST (our own active relay, lowest latency & ~0% drop).
+    /// - For Cone / quasi-Cone NATs: picks `relay_udp` + 1 fast server sharing the commercial
+    ///   `preferred_wan` / majority WAN IP (strictly rejecting known multi-WAN CERNET outliers so
+    ///   `punch::start` resolves a clean domestic Tier-1 server instead of poisoning `sniper_endpoint`).
+    /// - For Symmetric / Multi-Blade CGNATs: picks 1 best-tier server per distinct observed CGNAT
+    ///   blade IP (`mapped.ip()`, up to 4 servers) so ALL 4 ECMP CGNAT blades are sampled!
+    fn select_punch_stun_servers(&self, known_cone: bool) -> Vec<SocketAddr> {
+        let relay_stun = self
+            .relay_udp
+            .filter(|u| u.is_ipv4() && discovery::public_ip(u.ip()));
+        let mut pairs = self.observed_server_pairs(false);
+        pairs.sort_by_key(|(srv, _)| (Self::stun_server_tier(*srv, relay_stun), *srv));
+
+        let mut out: Vec<SocketAddr> = Vec::new();
+        if known_cone {
+            let mut ip_counts: HashMap<IpAddr, usize> = HashMap::new();
+            for (_, mapped) in &pairs {
+                *ip_counts.entry(mapped.ip()).or_default() += 1;
+            }
+            let pref_wan = self.preferred_wan_ip();
+            if let Some(w) = pref_wan {
+                ip_counts.entry(w).or_insert(1);
+            }
+            let majority_ip = ip_counts
+                .into_iter()
+                .max_by_key(|(ip, c)| (*c, Some(*ip) == pref_wan))
+                .map(|(ip, _)| ip)
+                .or(pref_wan);
+            if let Some(ru) = relay_stun {
+                out.push(ru);
+            }
+            for &(srv, mapped) in &pairs {
+                if out.len() >= 2 {
+                    break;
+                }
+                if majority_ip.is_none_or(|mip| mapped.ip() == mip)
+                    && !out.iter().any(|s| s.ip() == srv.ip())
+                {
+                    out.push(srv);
+                }
+            }
+        } else {
+            let mut covered_blades: Vec<IpAddr> = Vec::new();
+            if let Some(ru) = relay_stun {
+                out.push(ru);
+                if let Some((_, mapped)) = pairs.iter().find(|(s, _)| s.ip() == ru.ip()) {
+                    covered_blades.push(mapped.ip());
+                } else if let Some(obs_ip) = self
+                    .relay_observed_ip
+                    .filter(|ip| ip.is_ipv4() && discovery::public_ip(*ip))
+                {
+                    covered_blades.push(obs_ip);
+                }
+            }
+            for &(srv, mapped) in &pairs {
+                if out.len() >= 4 {
+                    break;
+                }
+                if !covered_blades.contains(&mapped.ip())
+                    && !out.iter().any(|s| s.ip() == srv.ip())
+                {
+                    covered_blades.push(mapped.ip());
+                    out.push(srv);
+                }
+            }
+            for &(srv, _) in &pairs {
+                if out.len() >= 4 {
+                    break;
+                }
+                if !out.iter().any(|s| s.ip() == srv.ip()) {
+                    out.push(srv);
+                }
+            }
+        }
+        out
+    }
+    /// Dynamically upgrades any active `PunchState` that started before local Cone/quasi-Cone
+    /// classification arrived, advertising `sniper_endpoint` in a bumped `PUNCH_PLAN` generation
+    /// and switching out of `DualSymmetric` into `ConeSniper`.
+    fn upgrade_active_punches_to_cone_sniper(&mut self) {
+        #[cfg(test)]
+        if self.nat_fixture.as_ref().is_some_and(|g| !g.is_cone()) {
+            return;
+        }
+        if !punch::is_cone_mapping(&self.local_profile.mapping) {
+            return;
+        }
+        let main = self.main_udp_cone_mapping();
+        let pref_wan = self.preferred_wan_ip();
+        let forced = self.config.transport.clone();
+        let mut traces = Vec::new();
+        let mut immediate_fires = Vec::new();
+        for (&pid, peer) in &mut self.peers {
+            if !peer.needs_direct_upgrade(forced.as_deref()) {
+                continue;
+            }
+            let peer_sniper = peer.remote_plan.as_ref().and_then(|r| r.sniper_endpoint);
+            if let Some(state) = &mut peer.punch {
+                if !state.candidates.is_empty() {
+                    let old = (state.sniper_endpoint, state.alternate_sniper_endpoint, state.use_main_udp_sniper);
+                    state.select_cone_socket(main, pref_wan);
+                    let Some(sniper) = state.sniper_endpoint else { continue };
+                    if old == (Some(sniper), state.alternate_sniper_endpoint, state.use_main_udp_sniper) { continue }
+                    state.probed_priority.clear();
+                    state.priority_cursor = 0;
+                    state.target_ready_rx = false;
+                    state.generation = state.generation.wrapping_add(1);
+                    state.announced = false;
+                    if state.birthday_expanded
+                        && peer_sniper.is_none()
+                        && state.role != punch::PunchRole::ConeSniper
+                    {
+                        state.role = punch::PunchRole::ConeSniper;
+                        state.feistel_cursor = 0;
+                        state.priority_cursor = 0;
+                        state.target_ready_rx = false;
+                        state.target_wait_until = None;
+                    } else if peer_sniper.is_some()
+                        && (!state.sockets.is_empty() || state.use_main_udp_sniper)
+                    {
+                        let fire_at = Instant::now() + Duration::from_millis(2);
+                        state.fire_at = Some(fire_at);
+                        immediate_fires.push((pid, state.generation, fire_at));
+                    }
+                    traces.push((pid, state.generation, sniper, state.role));
+                }
+            }
+        }
+        for (pid, generation, fire_at) in immediate_fires {
+            self.schedule_punch_fire(pid, generation, fire_at);
+        }
+        for (pid, generation, sniper, role) in traces {
+            self.trace(
+                "punch_sniper_upgraded",
+                serde_json::json!({
+                    "peer": pid.to_string(),
+                    "generation": generation.to_string(),
+                    "sniper_endpoint": sniper,
+                    "role": role,
+                    "local_mapping": self.local_profile.mapping,
+                }),
+            );
+        }
+    }
+    fn schedule_punch_fire(&self, peer: NodeId, generation: u64, fire_at: Instant) {
+        let tx = self.event_tx.clone();
+        let cancel = self
+            .peers
+            .get(&peer)
+            .and_then(|p| p.punch.as_ref())
+            .map(|s| s.cancel.clone())
+            .unwrap_or_else(|| self.cancel.clone());
+        let deadline = tokio::time::Instant::from_std(fire_at);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = tx.send(NetworkEvent::PunchFire { peer, generation }).await;
+                }
+            }
+        });
+    }
+    async fn send_punch_sync(
+        &mut self,
+        peer: NodeId,
+        msg: &punch::SyncMessage,
+        one_way_ms: u64,
+    ) {
+        if let Ok(encoded) = serde_json::to_vec(msg) {
+            let mut wire = Vec::with_capacity(1 + encoded.len());
+            wire.push(PUNCH_SYNC);
+            wire.extend_from_slice(&encoded);
+            let sent = self
+                .send_payload(peer, &wire, Some(Route::RelayTcp))
+                .await
+                .is_ok();
+            self.trace(
+                "punch_sync_tx",
+                serde_json::json!({
+                    "peer": peer.to_string(),
+                    "generation": msg.generation.to_string(),
+                    "action": msg.action,
+                    "fire_after_ms": msg.fire_after_ms,
+                    "one_way_ms": one_way_ms,
+                    "sent": sent,
+                }),
+            );
+        }
     }
     async fn punch_tick(&mut self, id: NodeId, global_budget: &mut usize) {
         let now = self.now_ms();
@@ -5272,6 +6807,14 @@ impl Engine<'_> {
         let local_adm = punch::is_single_port_per_host_mapping(&self.local_profile.mapping)
             && !punch::is_cone_mapping(&self.local_profile.mapping);
         let local_double_nat = self.local_profile.double_nat;
+        let one_way_ms = self.peers[&id]
+            .relay_one_way_ms(&self.relay_statuses, self.config.allow_loopback_candidates);
+        let post_warmup_servers = if !test_fixture_any {
+            self.select_punch_stun_servers(false)
+        } else {
+            Vec::new()
+        };
+        let physical_v4 = self.egress_v4();
         let p = self.peers.get_mut(&id).unwrap();
         if p.scheduler
             .metrics
@@ -5293,7 +6836,7 @@ impl Engine<'_> {
                 targets.insert(0, sniper_ep);
             }
         }
-        let peer_public_ips: Vec<IpAddr> = {
+        let mut peer_public_ips: Vec<IpAddr> = {
             let mut ips = Vec::new();
             for a in remote.candidates.iter().chain(&p.advert.udp) {
                 let ok_ip = a.is_ipv4()
@@ -5306,23 +6849,83 @@ impl Engine<'_> {
             }
             ips
         };
+        let remote_prof = p.remote_profile.clone();
         let Some(state) = &mut p.punch else {
             return;
         };
-        if state.sockets.is_empty() || targets.is_empty() {
+        for &ep in &state.post_candidates {
+            if !peer_public_ips.contains(&ep.ip()) {
+                peer_public_ips.push(ep.ip());
+            }
+        }
+        if (state.sockets.is_empty() && !state.use_main_udp_sniper) || targets.is_empty() {
             return;
+        }
+        if let Some(fire_at) = state.fire_at {
+            if fire_at.saturating_duration_since(Instant::now()) > Duration::from_millis(2) {
+                return;
+            }
+            state.fire_at = None;
         }
         let my_sniper = state.sniper_endpoint;
         let asymmetric_pair = !legacy_fixture && (my_sniper.is_some() != peer_sniper.is_some());
-        let stage1_3_limit = if asymmetric_pair {
-            // Fast ~1s PBA/stride check before engaging Asymmetric Cone-Sniper / Symmetric-Target!
-            256usize.min(targets.len().max(64))
+        let stage1_3_limit = if !legacy_fixture && my_sniper.is_none() && peer_sniper.is_some() {
+            // Remote ConeSniper already advertised its exact single `sniper_endpoint`!
+            // Skip Stage 1-3 guesswork immediately so 100% of our sockets aim straight at `peer_sniper`.
+            0usize
+        } else if asymmetric_pair {
+            // Fast ~250ms Stage 1 check while waiting for remote `TargetReady`, after which
+            // `ConeSniper` runs its deterministic PBA-64 sandwich & block sweep!
+            48usize.min(targets.len().max(24))
         } else {
-            (targets.len() * state.sockets.len().min(16)).clamp(256, 2048)
+            (targets.len() * state.sockets.len().max(1).min(16)).clamp(256, 2048)
         };
 
         let mut initial_target_warmup = false;
-        if state.attempts >= stage1_3_limit
+        let mut spawn_post_warmup: Option<(u64, CancellationToken)> = None;
+        let mut sync_to_send: Option<punch::SyncMessage> = None;
+        let mut hold_for_stage4_barrier: Option<(u64, Instant)> = None;
+
+        if state.pending_target_warmup {
+            state.pending_target_warmup = false;
+            state.birthday_expanded = true;
+            state.role = punch::PunchRole::SymmetricTarget;
+            initial_target_warmup = true;
+            if !test_fixture_any {
+                // Phase 1 of PBA Sandwich: expand to `SYMMETRIC_TARGET_BRACKET_SOCKETS` (`48 < 64`)
+                // first so even a newly leased 64-port PBA block retains `>= 16` free ports for
+                // `sample_post_warmup_blades` (`STUN_after`) to land inside that exact block!
+                let phase1_cap = if !post_warmup_servers.is_empty() && !state.post_warmup_sampled {
+                    punch::SYMMETRIC_TARGET_BRACKET_SOCKETS
+                } else {
+                    punch::SYMMETRIC_TARGET_SOCKETS
+                };
+                let (more_socks, more_permits) = punch::expand_birthday_sockets(
+                    state.sockets.len(),
+                    phase1_cap,
+                    physical_v4,
+                    &self.punch_slots,
+                    &self.event_tx,
+                    &state.cancel,
+                );
+                state.sockets.extend(more_socks);
+                state.permits.extend(more_permits);
+                if !post_warmup_servers.is_empty() && !state.post_warmup_sampled {
+                    state.post_warmup_sampled = true;
+                    spawn_post_warmup = Some((state.generation, state.cancel.clone()));
+                }
+            }
+            let total_socks = state.sockets.len();
+            self.log.lock().unwrap().record(
+                "punch_asymmetric_target",
+                serde_json::json!({
+                    "peer": id.to_string(),
+                    "sockets": total_socks,
+                    "target_sniper_endpoint": peer_sniper,
+                    "live_upgraded": true,
+                }),
+            );
+        } else if state.attempts >= stage1_3_limit
             && !legacy_fixture
             && !state.birthday_expanded
             && !peer_public_ips.is_empty()
@@ -5330,29 +6933,58 @@ impl Engine<'_> {
             state.birthday_expanded = true;
             if my_sniper.is_some() && peer_sniper.is_none() {
                 state.role = punch::PunchRole::ConeSniper;
+                if state.priority_targets.is_empty() {
+                    state.priority_targets = punch::sniper_priority_targets(
+                        &remote.candidates,
+                        &state.post_candidates,
+                        remote_prof.as_ref(),
+                        &peer_public_ips,
+                        1536,
+                    );
+                    state.priority_cursor = 0;
+                }
+                if !state.target_ready_rx && remote.sync_v2 {
+                    state.target_wait_until = Some(
+                        Instant::now()
+                            + Duration::from_millis((one_way_ms * 2 + 450).min(900)),
+                    );
+                }
                 self.log.lock().unwrap().record(
                     "punch_asymmetric_sniper",
                     serde_json::json!({
                         "peer": id.to_string(),
                         "sniper_endpoint": my_sniper,
+                        "use_main_udp_sniper": state.use_main_udp_sniper,
+                        "priority_targets": state.priority_targets.len(),
                         "peer_public_ips": peer_public_ips,
                         "pps_target": punch::SNIPER_PROBES_PER_TICK * 5,
+                        "awaiting_target_ready": !state.target_ready_rx && remote.sync_v2,
                     }),
                 );
             } else if my_sniper.is_none() && peer_sniper.is_some() {
                 state.role = punch::PunchRole::SymmetricTarget;
                 initial_target_warmup = true;
                 if !test_fixture_any {
+                    let phase1_cap =
+                        if !post_warmup_servers.is_empty() && !state.post_warmup_sampled {
+                            punch::SYMMETRIC_TARGET_BRACKET_SOCKETS
+                        } else {
+                            punch::SYMMETRIC_TARGET_SOCKETS
+                        };
                     let (more_socks, more_permits) = punch::expand_birthday_sockets(
                         state.sockets.len(),
-                        punch::SYMMETRIC_TARGET_SOCKETS,
-                        self.local_env.physical_v4.first().copied(),
+                        phase1_cap,
+                        physical_v4,
                         &self.punch_slots,
                         &self.event_tx,
                         &state.cancel,
                     );
                     state.sockets.extend(more_socks);
                     state.permits.extend(more_permits);
+                    if !post_warmup_servers.is_empty() && !state.post_warmup_sampled {
+                        state.post_warmup_sampled = true;
+                        spawn_post_warmup = Some((state.generation, state.cancel.clone()));
+                    }
                 }
                 let total_socks = state.sockets.len();
                 self.log.lock().unwrap().record(
@@ -5369,7 +7001,7 @@ impl Engine<'_> {
                     let (more_socks, more_permits) = punch::expand_birthday_sockets(
                         state.sockets.len(),
                         punch::BIRTHDAY_SOCKETS_PER_PEER,
-                        self.local_env.physical_v4.first().copied(),
+                        physical_v4,
                         &self.punch_slots,
                         &self.event_tx,
                         &state.cancel,
@@ -5378,6 +7010,20 @@ impl Engine<'_> {
                     state.permits.extend(more_permits);
                 }
                 let total_socks = state.sockets.len();
+                if remote.sync_v2 && !state.stage4_synced {
+                    state.stage4_synced = true;
+                    let margin_ms = 15u32;
+                    let fire_at =
+                        Instant::now() + Duration::from_millis(one_way_ms + u64::from(margin_ms));
+                    state.fire_at = Some(fire_at);
+                    sync_to_send = Some(punch::SyncMessage {
+                        generation: remote.generation,
+                        action: punch::SyncAction::Stage4Start,
+                        fire_after_ms: margin_ms,
+                        post_candidates: Vec::new(),
+                    });
+                    hold_for_stage4_barrier = Some((state.generation, fire_at));
+                }
                 self.log.lock().unwrap().record(
                     "punch_birthday_expanded",
                     serde_json::json!({
@@ -5390,17 +7036,62 @@ impl Engine<'_> {
             }
         }
 
+        if initial_target_warmup && remote.sync_v2 {
+            sync_to_send = Some(punch::SyncMessage {
+                generation: remote.generation,
+                action: punch::SyncAction::TargetReady,
+                fire_after_ms: 15,
+                post_candidates: state.post_candidates.clone(),
+            });
+        }
+
+        if hold_for_stage4_barrier.is_some() {
+            if let Some(msg) = sync_to_send {
+                self.send_punch_sync(id, &msg, one_way_ms).await;
+            }
+            if let Some((my_gen, fire_at)) = hold_for_stage4_barrier {
+                self.schedule_punch_fire(id, my_gen, fire_at);
+            }
+            return;
+        }
+
+        let holding_sniper_for_target = state.role == punch::PunchRole::ConeSniper
+            && !state.target_ready_rx
+            && state
+                .target_wait_until
+                .is_some_and(|until| Instant::now() < until);
+
+        let use_main_sniper = state.use_main_udp_sniper;
+        let make_sniper_route = |addr: SocketAddr, sockets: &[Arc<tokio::net::UdpSocket>]| {
+            if use_main_sniper || sockets.is_empty() {
+                Route::Udp(addr)
+            } else {
+                Route::PunchedUdp {
+                    socket: sockets[0].clone(),
+                    address: addr,
+                }
+            }
+        };
+
         // `(route, low_ttl, stun_wrap, skip_dup_check)`
         let mut planned_probes: Vec<(Route, bool, bool, bool)> = Vec::new();
+        if my_sniper.is_some()
+            && peer_sniper.is_some()
+        {
+            // Direct Cone <-> Cone 1-RTT crossing (`my_sniper` <-> `peer_sniper`), including
+            // when one or both peers upgraded to Cone after Stage 4 started.
+            for ep in peer_sniper.into_iter().chain(remote.alternate_sniper_endpoint) {
+                planned_probes.push((make_sniper_route(ep, &state.sockets), false, false, true));
+            }
+        }
         if initial_target_warmup {
-            // Immediately open ALL 256 CGNAT pinholes toward `peer_sniper` in one initial wave
-            // (~18 KB total) so ConeSniper's very first sweep sees all 256 open pinholes!
-            let target_ep = peer_sniper.unwrap_or(targets[0]);
-            for sock in &state.sockets {
+            // Immediately open all initial target CGNAT pinholes toward `peer_sniper` right before
+            // sending `TargetReady` (and right before `sample_post_warmup_blades` brackets them!).
+            for (index, sock) in state.sockets.iter().enumerate() {
                 planned_probes.push((
                     Route::PunchedUdp {
                         socket: sock.clone(),
-                        address: target_ep,
+                        address: remote.target_for_socket(index).unwrap_or(targets[0]),
                     },
                     false,
                     false,
@@ -5409,18 +7100,54 @@ impl Engine<'_> {
             }
             state.attempts = state.attempts.saturating_add(state.sockets.len());
             *global_budget = global_budget.saturating_sub(punch::SYMMETRIC_TARGET_PROBES_PER_TICK);
+        } else if let Some(extra_from) = state.pending_extra_target_from.take() {
+            // Open the Phase-2 post-bracket birthday sockets (`48..256`) toward `peer_sniper`,
+            // then immediately sample `STUN_after_2` so any brand-new random 64-port PBA block
+            // leased anywhere in `1024..65535` during this 208-socket burst is also captured!
+            for (index, sock) in state.sockets.iter().enumerate().skip(extra_from) {
+                planned_probes.push((
+                    Route::PunchedUdp {
+                        socket: sock.clone(),
+                        address: remote.target_for_socket(index).unwrap_or(targets[0]),
+                    },
+                    false,
+                    false,
+                    true,
+                ));
+            }
+            state.attempts = state
+                .attempts
+                .saturating_add(state.sockets.len().saturating_sub(extra_from));
+            *global_budget = global_budget.saturating_sub(punch::SYMMETRIC_TARGET_PROBES_PER_TICK);
+            if !test_fixture_any
+                && !post_warmup_servers.is_empty()
+                && !state.post_expansion_sampled
+            {
+                state.post_expansion_sampled = true;
+                spawn_post_warmup = Some((state.generation, state.cancel.clone()));
+            }
         } else {
-            let desired_per_tick = match state.role {
-                punch::PunchRole::ConeSniper => {
-                    if discovering {
-                        punch::SNIPER_PROBES_PER_TICK
-                    } else {
-                        punch::SNIPER_BG_PROBES_PER_TICK
+            let desired_per_tick = if holding_sniper_for_target {
+                punch::PROBES_PER_TICK
+            } else {
+                match state.role {
+                    punch::PunchRole::ConeSniper => {
+                        if test_fixture_any && discovering {
+                            192
+                        } else if state.priority_cursor < state.priority_targets.len() {
+                            punch::SNIPER_PRIORITY_PROBES_PER_TICK
+                        } else if state.sniper_probes_sent < punch::SNIPER_BURST_PROBES {
+                            punch::SNIPER_PROBES_PER_TICK
+                        } else {
+                            punch::SNIPER_BG_PROBES_PER_TICK
+                        }
                     }
+                    punch::PunchRole::SymmetricTarget => punch::SYMMETRIC_TARGET_PROBES_PER_TICK,
+                    punch::PunchRole::DualSymmetric if discovering => {
+                        punch::DUAL_SYM_PROBES_PER_TICK
+                    }
+                    _ => punch::PROBES_PER_TICK,
                 }
-                punch::PunchRole::SymmetricTarget => punch::SYMMETRIC_TARGET_PROBES_PER_TICK,
-                punch::PunchRole::DualSymmetric if discovering => punch::DUAL_SYM_PROBES_PER_TICK,
-                _ => punch::PROBES_PER_TICK,
             };
             let count = desired_per_tick.min(*global_budget);
             for _ in 0..count {
@@ -5428,112 +7155,141 @@ impl Engine<'_> {
                     break;
                 }
                 let index = state.attempts;
-                if index < stage1_3_limit || peer_public_ips.is_empty() || legacy_fixture {
-                    // If we already know our fixed Cone Sniper socket (`sockets[0]`), concentrate
-                    // Stage 1-3 probes onto `sockets[0]` when facing a non-Cone peer so any early
-                    // hit matches the advertised `sniper_endpoint`.
-                    let socket_index = if asymmetric_pair && my_sniper.is_some() {
-                        0
-                    } else {
-                        index % state.sockets.len()
-                    };
-                    let target_index = if asymmetric_pair && my_sniper.is_some() {
-                        index % targets.len()
-                    } else {
-                        (index / state.sockets.len() + socket_index * 3) % targets.len()
-                    };
-                    let addr = targets[target_index];
-                    let low_ttl = !test_fixture_any
-                        && index < state.sockets.len()
-                        && discovery::public_ip(addr.ip());
-                    let stun_wrap = !test_fixture_any && index >= 128 && index % 4 == 3;
-                    planned_probes.push((
-                        Route::PunchedUdp {
-                            socket: state.sockets[socket_index].clone(),
-                            address: addr,
-                        },
-                        low_ttl,
-                        stun_wrap,
-                        false,
-                    ));
+                if index < stage1_3_limit
+                    || holding_sniper_for_target
+                    || peer_public_ips.is_empty()
+                    || legacy_fixture
+                {
+                    // If we already know our fixed Cone Sniper endpoint, concentrate Stage 1-3 probes
+                    // onto our sniper socket (`sockets[0]` or `self.udp`) when facing a non-Cone peer.
+                    if asymmetric_pair && my_sniper.is_some() {
+                        let addr = targets[index % targets.len()];
+                        let stun_wrap = !test_fixture_any && index >= 64 && index % 4 == 3;
+                        planned_probes.push((
+                            make_sniper_route(addr, &state.sockets),
+                            false,
+                            stun_wrap,
+                            false,
+                        ));
+                    } else if !state.sockets.is_empty() {
+                        let socket_index = index % state.sockets.len();
+                        let target_index =
+                            (index / state.sockets.len() + socket_index * 3) % targets.len();
+                        let addr = targets[target_index];
+                        let low_ttl = !test_fixture_any
+                            && index < state.sockets.len()
+                            && discovery::public_ip(addr.ip());
+                        let stun_wrap = !test_fixture_any && index >= 128 && index % 4 == 3;
+                        planned_probes.push((
+                            Route::PunchedUdp {
+                                socket: state.sockets[socket_index].clone(),
+                                address: addr,
+                            },
+                            low_ttl,
+                            stun_wrap,
+                            false,
+                        ));
+                    }
                 } else {
                     match state.role {
                         punch::PunchRole::ConeSniper => {
-                            // Concentrate 100% of probes on `sockets[0]` (`sniper_endpoint`) and sweep
-                            // 100% of all 64,512 ports across EVERY CGNAT blade IP without skipping!
-                            let cursor = state.feistel_cursor;
-                            let ip_count = peer_public_ips.len();
-                            let ip = peer_public_ips[(cursor as usize) % ip_count];
-                            let port_step = cursor / (ip_count as u32);
-                            let port = punch::feistel_port(port_step, state.feistel_seed);
-                            let stun_wrap = !test_fixture_any && port_step % 8 == 7;
-                            state.feistel_cursor = state.feistel_cursor.wrapping_add(1);
-                            let full_cycle = punch::EPHEMERAL_COUNT.saturating_mul(ip_count as u32);
-                            if state.feistel_cursor >= full_cycle {
-                                state.feistel_cursor = 0;
-                                state.feistel_seed = state.feistel_seed.wrapping_add(0x9E37_79B9);
+                            // Phase A: Sweep post-TargetReady PBA-64 sandwich & block bullseye targets FIRST
+                            // (without consuming Phase-B `SNIPER_BURST_PROBES`!).
+                            if state.priority_cursor < state.priority_targets.len() {
+                                let p_idx = state.priority_cursor;
+                                let target = state.priority_targets[p_idx];
+                                state.priority_cursor += 1;
+                                state.probed_priority.insert(target);
+                                let stun_wrap = !test_fixture_any && p_idx % 8 == 7;
+                                planned_probes.push((
+                                    make_sniper_route(target, &state.sockets),
+                                    false,
+                                    stun_wrap,
+                                    true,
+                                ));
+                            } else {
+                                // Phase B: PBA-64 Stratified Feistel bijection across all CGNAT blade IPs
+                                // (Pass 0 = 4,032 probes visits 100% of all 1,008 64-port PBA blocks on all 4 blades).
+                                state.sniper_probes_sent =
+                                    state.sniper_probes_sent.saturating_add(1);
+                                let cursor = state.feistel_cursor;
+                                let ip_count = peer_public_ips.len();
+                                let ip = peer_public_ips[(cursor as usize) % ip_count];
+                                let port_step = cursor / (ip_count as u32);
+                                let port = punch::feistel_port(port_step, state.feistel_seed);
+                                let stun_wrap = !test_fixture_any && port_step % 8 == 7;
+                                state.feistel_cursor = state.feistel_cursor.wrapping_add(1);
+                                let full_cycle =
+                                    punch::EPHEMERAL_COUNT.saturating_mul(ip_count as u32);
+                                if state.feistel_cursor >= full_cycle {
+                                    state.feistel_cursor = 0;
+                                    state.feistel_seed =
+                                        state.feistel_seed.wrapping_add(0x9E37_79B9);
+                                }
+                                planned_probes.push((
+                                    make_sniper_route(SocketAddr::new(ip, port), &state.sockets),
+                                    false,
+                                    stun_wrap,
+                                    true,
+                                ));
                             }
-                            planned_probes.push((
-                                Route::PunchedUdp {
-                                    socket: state.sockets[0].clone(),
-                                    address: SocketAddr::new(ip, port),
-                                },
-                                false,
-                                stun_wrap,
-                                true,
-                            ));
                         }
                         punch::PunchRole::SymmetricTarget => {
-                            // Pin ALL 256 local sockets exclusively to the Cone peer's fixed `sniper_endpoint`,
-                            // holding 256 live CGNAT pinholes wide open for the Cone Sniper to hit!
-                            let target_ep = peer_sniper.unwrap_or(targets[0]);
-                            let cursor = state.feistel_cursor as usize;
-                            let sock = state.sockets[cursor % state.sockets.len()].clone();
-                            let stun_wrap =
-                                !test_fixture_any && (cursor / state.sockets.len()) % 4 == 3;
-                            state.feistel_cursor = state.feistel_cursor.wrapping_add(1);
-                            planned_probes.push((
-                                Route::PunchedUdp {
-                                    socket: sock,
-                                    address: target_ep,
-                                },
-                                false,
-                                stun_wrap,
-                                true,
-                            ));
+                            if !state.sockets.is_empty() {
+                                let cursor = state.feistel_cursor as usize;
+                                let socket_index = cursor % state.sockets.len();
+                                let target_ep = remote.target_for_socket(socket_index).unwrap_or(targets[0]);
+                                let sock = state.sockets[socket_index].clone();
+                                let stun_wrap =
+                                    !test_fixture_any && (cursor / state.sockets.len()) % 4 == 3;
+                                state.feistel_cursor = state.feistel_cursor.wrapping_add(1);
+                                planned_probes.push((
+                                    Route::PunchedUdp {
+                                        socket: sock,
+                                        address: target_ep,
+                                    },
+                                    false,
+                                    stun_wrap,
+                                    true,
+                                ));
+                            }
                         }
                         _ => {
-                            // Stage 4 Dual-Symmetric: 192 sockets x per-blade 64,512-port Feistel bijection.
-                            // When local NAT is ADM (`address_dependent`), `sockets[0]` reuses ONE single
-                            // external port per destination IP, so keeping `sockets[0]` on even steps turns
-                            // predictable/windowed ADM into a 1D sniper while odd steps retain full 192-socket birthday!
-                            let cursor = state.feistel_cursor;
-                            let ip_count = peer_public_ips.len();
-                            let ip = peer_public_ips[(cursor as usize) % ip_count];
-                            let port_step = cursor / (ip_count as u32);
-                            let port = punch::feistel_port(port_step, state.feistel_seed);
-                            let sock_idx = if local_adm && cursor % 2 == 0 {
-                                0
-                            } else {
-                                (cursor as usize) % state.sockets.len()
-                            };
-                            let sock = state.sockets[sock_idx].clone();
-                            let stun_wrap = !test_fixture_any && cursor % 4 == 3;
-                            state.feistel_cursor = state.feistel_cursor.wrapping_add(1);
-                            let full_cycle = punch::EPHEMERAL_COUNT.saturating_mul(ip_count as u32);
-                            if state.feistel_cursor >= full_cycle {
-                                state.feistel_cursor = 0;
-                                state.feistel_seed = state.feistel_seed.wrapping_add(0x9E37_79B9);
+                            if !state.sockets.is_empty() {
+                                // Stage 4 Dual-Symmetric: 256 sockets x per-blade 64,512-port Feistel bijection
+                                // with coprime blade-to-socket indexing (`dual_symmetric_socket_index`).
+                                let cursor = state.feistel_cursor;
+                                let ip_count = peer_public_ips.len();
+                                let blade_idx = (cursor as usize) % ip_count;
+                                let ip = peer_public_ips[blade_idx];
+                                let port_step = cursor / (ip_count as u32);
+                                let port = punch::feistel_port(port_step, state.feistel_seed);
+                                let sock_idx = punch::dual_symmetric_socket_index(
+                                    port_step,
+                                    blade_idx,
+                                    state.sockets.len(),
+                                    local_adm,
+                                );
+                                let sock = state.sockets[sock_idx].clone();
+                                let stun_wrap = !test_fixture_any && cursor % 4 == 3;
+                                state.feistel_cursor = state.feistel_cursor.wrapping_add(1);
+                                let full_cycle =
+                                    punch::EPHEMERAL_COUNT.saturating_mul(ip_count as u32);
+                                if state.feistel_cursor >= full_cycle {
+                                    state.feistel_cursor = 0;
+                                    state.feistel_seed =
+                                        state.feistel_seed.wrapping_add(0x9E37_79B9);
+                                }
+                                planned_probes.push((
+                                    Route::PunchedUdp {
+                                        socket: sock,
+                                        address: SocketAddr::new(ip, port),
+                                    },
+                                    false,
+                                    stun_wrap,
+                                    true,
+                                ));
                             }
-                            planned_probes.push((
-                                Route::PunchedUdp {
-                                    socket: sock,
-                                    address: SocketAddr::new(ip, port),
-                                },
-                                false,
-                                stun_wrap,
-                                true,
-                            ));
                         }
                     }
                 }
@@ -5555,39 +7311,86 @@ impl Engine<'_> {
             let nonce = rand::random::<u64>();
             let mut data = vec![frame::PING];
             data.extend_from_slice(&nonce.to_be_bytes());
-            if !test_fixture_any
-                && (low_ttl || stun_wrap)
-                && let Route::PunchedUdp { socket, address } = &route
-            {
-                let maybe_encrypted = self
-                    .peers
-                    .get_mut(&id)
-                    .and_then(|p| p.session.as_mut())
-                    .and_then(|s| s.encrypt(&data).ok());
-                if let Some(encrypted) = maybe_encrypted {
-                    if low_ttl {
-                        let hop_ttl = if local_double_nat { 4 } else { 3 };
-                        let _ =
-                            net_env::send_udp_with_ttl(socket, &encrypted, *address, hop_ttl).await;
+            if !test_fixture_any && (low_ttl || stun_wrap) {
+                match &route {
+                    Route::PunchedUdp { socket, address } => {
+                        let maybe_encrypted = self
+                            .peers
+                            .get_mut(&id)
+                            .and_then(|p| p.session.as_mut())
+                            .and_then(|s| s.encrypt(&data).ok());
+                        if let Some(encrypted) = maybe_encrypted {
+                            if low_ttl {
+                                let hop_ttl = if local_double_nat { 4 } else { 3 };
+                                let _ = net_env::send_udp_with_ttl(
+                                    socket, &encrypted, *address, hop_ttl,
+                                )
+                                .await;
+                            }
+                            let wire = if stun_wrap {
+                                stun::wrap_indication(&encrypted)
+                            } else {
+                                encrypted
+                            };
+                            if socket.send_to(&wire, *address).await.is_ok() {
+                                self.probes
+                                    .insert((id, nonce), (path, Instant::now(), false));
+                                self.peers.get_mut(&id).unwrap().discovery_probes_sent += 1;
+                            }
+                        }
+                        continue;
                     }
-                    let wire = if stun_wrap {
-                        stun::wrap_indication(&encrypted)
-                    } else {
-                        encrypted
-                    };
-                    if socket.send_to(&wire, *address).await.is_ok() {
-                        self.probes
-                            .insert((id, nonce), (path, Instant::now(), false));
-                        self.peers.get_mut(&id).unwrap().discovery_probes_sent += 1;
+                    Route::Udp(address) if stun_wrap => {
+                        let maybe_encrypted = self
+                            .peers
+                            .get_mut(&id)
+                            .and_then(|p| p.session.as_mut())
+                            .and_then(|s| s.encrypt(&data).ok());
+                        if let Some(encrypted) = maybe_encrypted {
+                            let wire = stun::wrap_indication(&encrypted);
+                            if self
+                                .udp
+                                .send_to(&wire, transport::socket_addr_for(&self.udp, *address))
+                                .await
+                                .is_ok()
+                            {
+                                self.probes
+                                    .insert((id, nonce), (path, Instant::now(), false));
+                                self.peers.get_mut(&id).unwrap().discovery_probes_sent += 1;
+                            }
+                        }
+                        continue;
                     }
+                    _ => {}
                 }
-                continue;
             }
             if self.send_payload(id, &data, Some(route)).await.is_ok() {
                 self.probes
                     .insert((id, nonce), (path, Instant::now(), false));
                 self.peers.get_mut(&id).unwrap().discovery_probes_sent += 1;
             }
+        }
+        // Spawn `sample_post_warmup_blades` (`STUN_after`) AFTER the 48 outbound target packets
+        // have been sent to the OS socket buffer so the CGNAT allocates their pinholes first!
+        if let Some((my_gen, cancel_tok)) = spawn_post_warmup {
+            let expected_blades = self
+                .local_profile
+                .blades
+                .len()
+                .max(post_warmup_servers.len())
+                .clamp(1, 4);
+            punch::sample_post_warmup_blades(
+                id,
+                my_gen,
+                post_warmup_servers,
+                expected_blades,
+                physical_v4,
+                self.event_tx.clone(),
+                cancel_tok,
+            );
+        }
+        if let Some(msg) = sync_to_send {
+            self.send_punch_sync(id, &msg, one_way_ms).await;
         }
     }
     fn snapshot(&mut self) {

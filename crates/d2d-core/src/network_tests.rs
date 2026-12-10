@@ -1652,3 +1652,318 @@ async fn multi_relay_cluster_federates_peers_and_forwards_encrypted_traffic() {
     relay1.stop().await;
     relay2.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_quasi_cone_upgrade_and_target_ready_barrier_punch_four_blade_cgnat() {
+    use crate::nat_fixture::Gateway;
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut c = config(format!("ws://{}/connect", relay.http));
+    c.transport = Some("udp".into());
+    let mut cone = start_node(c.clone()).unwrap();
+    let mut sym = start_node(c).unwrap();
+    let s_cone = cone.wait_online(Duration::from_secs(40)).await.unwrap();
+    let s_sym = sym.wait_online(Duration::from_secs(40)).await.unwrap();
+    let cone_id = NodeId::parse(&s_cone.node_id).unwrap();
+    let sym_id = NodeId::parse(&s_sym.node_id).unwrap();
+    wait_peer(&cone, sym_id, Some("udp"), Duration::from_secs(12))
+        .await
+        .unwrap();
+
+    // Verify Bug #4 fix: repeated public IPv6 TCP STUN observations must NOT overwrite
+    // IPv4 multi-port CGNAT `pba` / `destination_dependent` `tcp_mapping` into `"endpoint_independent"`.
+    let tcp_map_pba = sym
+        .simulate_tcp_stun_sequence_for_test(vec![
+            "116.162.236.93:53913".parse().unwrap(),
+            "[2408:8470:1804:f9c2::2]:36157".parse().unwrap(),
+            "116.162.236.29:40653".parse().unwrap(),
+            "116.162.236.93:54119".parse().unwrap(),
+            "[2408:8470:1804:f9c2::2]:36157".parse().unwrap(),
+        ])
+        .await;
+    assert_eq!(
+        tcp_map_pba, "pba",
+        "IPv6 TCP STUN repeat must preserve IPv4 PBA tcp_mapping"
+    );
+    let tcp_map_sym = sym
+        .simulate_tcp_stun_sequence_for_test(vec![
+            "116.162.236.93:15200".parse().unwrap(),
+            "[2408:8470:1804:f9c2::2]:36157".parse().unwrap(),
+            "116.162.236.29:40653".parse().unwrap(),
+            "116.162.236.93:54119".parse().unwrap(),
+            "[2408:8470:1804:f9c2::2]:36157".parse().unwrap(),
+        ])
+        .await;
+    assert_eq!(
+        tcp_map_sym, "destination_dependent",
+        "IPv6 TCP STUN repeat must never pollute IPv4 symmetric tcp_mapping"
+    );
+
+    // Replicate exact real-world race from `Dots2Dots-debug-1796814138.json`:
+    // 1. `cone` (Port-Restricted Cone NAT `127.0.0.2`) starts UDP punch BEFORE `NatReport`
+    //    finishes (`suppress_initial_sniper = true` -> initial `PUNCH_PLAN` has `sniper_endpoint: None`).
+    // 2. `sym` sits behind 4-Blade Random-Port Symmetric CGNAT (`127.0.0.{3,4,5,6}`).
+    // 3. 1.1s later (< 4s plan cooldown!), `cone` receives late `quasi_cone` classification,
+    //    upgrades its active punch to `ConeSniper`, re-announces `PUNCH_PLAN`, `sym` accepts
+    //    immediately, fires 256 target pinholes + `TargetReady` barrier, and establishes 1-hop UDP!
+    let g_cone = Gateway::new_port_restricted_cone("127.0.0.2".parse().unwrap()).await;
+    let g_sym = Gateway::new_multi_blade_cgnat(vec![
+        "127.0.0.3".parse().unwrap(),
+        "127.0.0.4".parse().unwrap(),
+        "127.0.0.5".parse().unwrap(),
+        "127.0.0.6".parse().unwrap(),
+    ])
+    .await;
+    cone.candidate_for_test("127.0.0.2:19001".parse().unwrap())
+        .await
+        .unwrap();
+    sym.candidate_for_test("127.0.0.3:19001".parse().unwrap())
+        .await
+        .unwrap();
+    cone.punch_fixture_opts(g_cone.clone(), false, true).await;
+    sym.punch_fixture(g_sym.clone(), false).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    cone.punch_fixture_opts(g_cone.clone(), true, true).await;
+    sym.punch_fixture(g_sym.clone(), true).await;
+
+    // Wait 1.1s so initial `sniper_endpoint: None` plans are already exchanged (< 4s cooldown!),
+    // then deliver late `quasi_cone` `NatReport` on `cone`.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    cone.simulate_late_nat_mapping_for_test("quasi_cone").await;
+
+    let ready = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let ready_cone = cone.status.borrow().peers.iter().any(|p| {
+                p.connected
+                    && p.transport.as_deref() == Some("udp")
+                    && p.endpoint.as_ref().is_some_and(|s| {
+                        s.starts_with("127.0.0.3:")
+                            || s.starts_with("127.0.0.4:")
+                            || s.starts_with("127.0.0.5:")
+                            || s.starts_with("127.0.0.6:")
+                    })
+            });
+            let ready_sym = sym.status.borrow().peers.iter().any(|p| {
+                p.connected
+                    && p.transport.as_deref() == Some("udp")
+                    && p.endpoint
+                        .as_ref()
+                        .is_some_and(|s| s.starts_with("127.0.0.2:"))
+            });
+            if ready_cone && ready_sym {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "late quasi_cone upgrade + TargetReady sync failed: CONE={:?} SYM={:?}",
+        cone.status.borrow().peers,
+        sym.status.borrow().peers,
+    );
+
+    cone.send_application(sym_id, b"late-sniper-sync-ok".to_vec())
+        .await
+        .unwrap();
+    sym.send_application(cone_id, b"four-blade-target-ready-ok".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), sym.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"late-sniper-sync-ok"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), cone.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"four-blade-target-ready-ok"
+    );
+
+    cone.stop().await;
+    sym.stop().await;
+    relay.stop().await;
+    g_cone.cancel.cancel();
+    g_sym.cancel.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn campus_stun_timeout_main_udp_fallback_and_pba64_post_warmup_sandwich_punch_four_blade_cgnat()
+{
+    campus_main_udp_round_trip(crate::node::ConeFixture::AuxiliaryTimeout).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corroborated_main_udp_reaches_peer_when_stun_also_answers_on_auxiliary_socket() {
+    campus_main_udp_round_trip(crate::node::ConeFixture::ObservedAuxiliary).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn alternate_wan_udp_reaches_peer_when_primary_mapping_is_unreachable() {
+    campus_main_udp_round_trip(crate::node::ConeFixture::AlternateWanOnly).await;
+}
+
+async fn campus_main_udp_round_trip(fixture: crate::node::ConeFixture) {
+    use crate::nat_fixture::Gateway;
+    use std::net::SocketAddr;
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut c = config(format!("ws://{}/connect", relay.http));
+    let forced = (fixture != crate::node::ConeFixture::AlternateWanOnly).then_some("udp");
+    c.transport = forced.map(str::to_owned);
+    let mut cone = start_node(c.clone()).unwrap();
+    let mut sym = start_node(c).unwrap();
+    let s_cone = cone.wait_online(Duration::from_secs(40)).await.unwrap();
+    let s_sym = sym.wait_online(Duration::from_secs(40)).await.unwrap();
+    let cone_id = NodeId::parse(&s_cone.node_id).unwrap();
+    let sym_id = NodeId::parse(&s_sym.node_id).unwrap();
+    wait_peer(&cone, sym_id, forced, Duration::from_secs(12))
+        .await
+        .unwrap();
+
+    // 1. China Unicom 4-Blade PBA-64 Spillover CGNAT on `sym`:
+    //    `STUN_before` (`observe`) sees ONLY Block #1 on `127.0.0.{3,4,5,6}`, then Block #1
+    //    overflows and `sym`'s ONLY 2 target sockets spill over `>= 8,192` ports away into a
+    //    brand-new 64-port PBA block `[blk2_base..blk2_base+63]` on `127.0.0.4`, captured ONLY
+    //    by `STUN_after` (`post_sentinel`)!
+    let (g_sym, post_sentinel) = Gateway::new_four_blade_pba64_spillover(
+        vec![
+            "127.0.0.3".parse().unwrap(),
+            "127.0.0.4".parse().unwrap(),
+            "127.0.0.5".parse().unwrap(),
+            "127.0.0.6".parse().unwrap(),
+        ],
+        4,
+        4,
+    )
+    .await;
+
+    let real_cone_udp = cone.udp_address_for_test().await;
+    let fake_lan_port = if real_cone_udp.port() == 58444 {
+        58445
+    } else {
+        58444
+    };
+    // Advertise fake un-STUNned port `58444` in `cone`'s PeerAdvert (and `127.0.0.3:19001` on `sym`)
+    // so ordinary `Advert.udp` probing CANNOT connect!
+    cone.candidate_for_test(SocketAddr::new("127.0.0.1".parse().unwrap(), fake_lan_port))
+        .await
+        .unwrap();
+    sym.candidate_for_test("127.0.0.3:19001".parse().unwrap())
+        .await
+        .unwrap();
+    sym.punch_fixture(g_sym.clone(), false).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // 2. Verify STUN server selector (`relay_udp` + domestic fast server, 4-blade coverage) AND
+    //    auxiliary STUN timeout guard (`stun_verified: false` must reject fake `58444` and fall
+    //    back to `self.udp`'s verified `real_cone_udp` with `use_main_udp_sniper = true`!).
+    let (sniper_ep, use_main, cone_servers, sym_servers) = cone
+        .simulate_cone_punch_for_test(fake_lan_port, fixture)
+        .await;
+    assert_eq!(
+        cone_servers,
+        vec![
+            "117.72.222.251:6969".parse().unwrap(),
+            "175.6.157.107:3478".parse().unwrap(),
+        ],
+        "Cone selector must pick relay_udp first + domestic same-WAN server, rejecting overseas 46.x/52.x & CERNET outlier"
+    );
+    assert_eq!(
+        sym_servers.len(),
+        4,
+        "4-blade CGNAT selector must sample all 4 distinct CGNAT blades: {sym_servers:?}"
+    );
+    assert_eq!(
+        sym_servers[0],
+        "117.72.222.251:6969".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        sniper_ep,
+        Some(if fixture == crate::node::ConeFixture::AlternateWanOnly {
+            SocketAddr::from(([127, 0, 0, 8], fake_lan_port))
+        } else {
+            real_cone_udp
+        }),
+        "the independently corroborated main port must take precedence over auxiliary {fake_lan_port}"
+    );
+    assert!(use_main, "must activate use_main_udp_sniper on self.udp");
+
+    // 3. Start `sym` behind the 4-blade PBA-64 spillover gateway, then deliver `PunchPostWarmup`
+    //    (`STUN_after` = `post_sentinel`) so `TargetReady.post_candidates` guides `cone` straight
+    //    into the newly leased 64-port PBA block `[blk2_base..blk2_base+63]` on `127.0.0.4`!
+    sym.punch_fixture(g_sym.clone(), true).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    sym.simulate_post_warmup_for_test(vec![post_sentinel]).await;
+
+    // With only 2 target sockets across 4 blades (`2 / 258,048` random hit rate), blind scanning
+    // would take >2 minutes; PBA-64 `post_candidates` bullseye must punch in < 5 seconds!
+    let ready = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let ready_cone = cone.status.borrow().peers.iter().any(|p| {
+                p.connected
+                    && p.transport.as_deref() == Some("udp")
+                    && p.endpoint
+                        .as_ref()
+                        .is_some_and(|s| s.starts_with("127.0.0.4:"))
+            });
+            let ready_sym = sym.status.borrow().peers.iter().any(|p| {
+                p.connected
+                    && p.transport.as_deref() == Some("udp")
+                    && p.endpoint.as_deref() == Some(&real_cone_udp.to_string())
+            });
+            if ready_cone && ready_sym {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "campus main-UDP fallback + 4-blade PBA-64 post-warmup sandwich failed: CONE={:?} SYM={:?}",
+        cone.status.borrow().peers,
+        sym.status.borrow().peers,
+    );
+
+    // Verify automatic nomination as well as reachability when both relays and
+    // direct routes are allowed. Both nodes must commit the same UDP revision.
+    if forced.is_none() {
+        agreed_pair(&cone, &sym, false, Duration::from_secs(8)).await;
+        assert_eq!(cone.status.borrow().peers[0].transport.as_deref(), Some("udp"));
+        assert_eq!(sym.status.borrow().peers[0].transport.as_deref(), Some("udp"));
+    }
+
+    cone.send_application(sym_id, b"campus-main-udp-sniper-ok".to_vec())
+        .await
+        .unwrap();
+    sym.send_application(cone_id, b"unicom-pba64-sandwich-ok".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), sym.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"campus-main-udp-sniper-ok"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), cone.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"unicom-pba64-sandwich-ok"
+    );
+
+    cone.stop().await;
+    sym.stop().await;
+    relay.stop().await;
+    g_sym.cancel.cancel();
+}

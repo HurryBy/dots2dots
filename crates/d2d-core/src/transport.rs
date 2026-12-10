@@ -117,7 +117,17 @@ pub enum NetworkEvent {
         sockets: Vec<Arc<tokio::net::UdpSocket>>,
         candidates: Vec<SocketAddr>,
         sniper_endpoint: Option<SocketAddr>,
+        stun_verified: bool,
         permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    },
+    PunchPostWarmup {
+        peer: d2d_protocol::frame::NodeId,
+        generation: u64,
+        candidates: Vec<SocketAddr>,
+    },
+    PunchFire {
+        peer: d2d_protocol::frame::NodeId,
+        generation: u64,
     },
     TcpStun {
         endpoint: SocketAddr,
@@ -132,6 +142,13 @@ pub enum NetworkEvent {
 }
 
 pub fn dual_stack_socket() -> Result<std::net::UdpSocket> {
+    dual_stack_socket_on(None, None)
+}
+
+pub fn dual_stack_socket_on(
+    physical_v4: Option<std::net::Ipv4Addr>,
+    physical_if_v4: Option<u32>,
+) -> Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
         .and_then(|s| {
             s.set_only_v6(false)?;
@@ -143,6 +160,9 @@ pub fn dual_stack_socket() -> Result<std::net::UdpSocket> {
             s.bind(&"0.0.0.0:0".parse::<SocketAddr>().unwrap().into())?;
             Ok::<_, std::io::Error>(s)
         })?;
+    if physical_v4.is_some() || physical_if_v4.is_some() {
+        crate::net_env::bind_socket_to_physical_v4(&socket, physical_v4, physical_if_v4);
+    }
     crate::net_env::disable_windows_udp_connreset(&socket);
     socket.set_nonblocking(true)?;
     let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);

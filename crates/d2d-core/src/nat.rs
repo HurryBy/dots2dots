@@ -430,6 +430,7 @@ pub async fn detect_with_physical(physical_ip: Option<Ipv4Addr>) -> NatReport {
 }
 
 async fn detect_inner(physical_ip: Option<Ipv4Addr>) -> NatReport {
+    let physical_ip = physical_ip.or_else(net_env::default_physical_v4);
     let Ok(socket) = net_env::bind_udp_v4_on(physical_ip) else {
         return NatReport::default();
     };

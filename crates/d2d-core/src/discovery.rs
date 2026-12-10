@@ -46,10 +46,13 @@ pub fn public_ip(ip: IpAddr) -> bool {
 /// Interleave public and LAN endpoints so adding interfaces cannot hide a
 /// public candidate beyond a fixed prefix. Every advertised candidate gets a
 /// turn, including the reverse TCP direction.
-pub fn ordered_candidates(endpoints: &[SocketAddr]) -> Vec<SocketAddr> {
+pub fn ordered_candidates(endpoints: &[SocketAddr], has_global_v6: bool) -> Vec<SocketAddr> {
     let mut public = Vec::new();
     let mut local = Vec::new();
     for &a in endpoints {
+        if a.is_ipv6() && public_ip(a.ip()) && !has_global_v6 {
+            continue;
+        }
         let list = if public_ip(a.ip()) {
             &mut public
         } else {
@@ -234,9 +237,11 @@ mod tests {
         .iter()
         .map(|a| a.parse().unwrap())
         .collect();
-        let ordered = ordered_candidates(&candidates);
+        let ordered = ordered_candidates(&candidates, true);
         assert_eq!(ordered[0], candidates[4]);
         assert_eq!(ordered.len(), candidates.len());
+        let mobile = [candidates[5], candidates[0], candidates[1], candidates[4]];
+        assert_eq!(ordered_candidates(&mobile, false), [candidates[4], candidates[0], candidates[1]]);
         assert!(!public_ip("198.18.0.1".parse().unwrap()));
         assert!(!public_ip("100.64.0.1".parse().unwrap()));
     }

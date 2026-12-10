@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "d2d-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "d2d-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "d2d-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "dots2dots-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "d2d-core",
