@@ -1,6 +1,5 @@
-/// Minimal RFC 5389 binding transactions, TCP STUN framing, and Binding Indication
-/// encapsulation (0x0011 + DATA 0x0013) for anti-DPI / firewall traversal.
-use anyhow::{Result, bail, ensure};
+//! RFC 8489 Binding transactions, TCP STUN framing and the legacy D2D private envelope.
+use anyhow::{Context, Result, bail, ensure};
 use rand::RngCore;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 pub const COOKIE: u32 = 0x2112A442;
@@ -24,24 +23,41 @@ pub fn change_request(change_ip: bool, change_port: bool) -> ([u8; 12], Vec<u8>)
     (id, out)
 }
 
-/// RFC 5780 addresses are hints only; callers must verify response source and
-/// transaction before using them and must restrict alternate destinations.
+fn body(bytes: &[u8], message_type: u16) -> Option<&[u8]> {
+    let header = bytes.get(..20)?;
+    let n = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    (header[..2] == message_type.to_be_bytes()
+        && header[4..8] == COOKIE.to_be_bytes()
+        && n % 4 == 0
+        && n == bytes.len() - 20)
+        .then_some(&bytes[20..])
+}
+
+fn take_attribute<'a>(body: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
+    let header = body.get(..4)?;
+    let kind = u16::from_be_bytes([header[0], header[1]]);
+    let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    let value = body.get(4..4 + len)?;
+    *body = body.get(4 + ((len + 3) & !3)..)?;
+    Some((kind, value))
+}
+
+/// RFC 5780 addresses are hints only; callers also verify source and transaction.
 pub fn other_address(bytes: &[u8]) -> Option<SocketAddr> {
-    let mut offset = 20;
-    while offset + 4 <= bytes.len() {
-        let kind = u16::from_be_bytes(bytes[offset..offset + 2].try_into().ok()?);
-        let len = u16::from_be_bytes(bytes[offset + 2..offset + 4].try_into().ok()?) as usize;
-        offset += 4;
-        let a = bytes.get(offset..offset + len)?;
-        if kind == 0x802c && len == 8 && a[1] == 1 {
-            return Some(SocketAddr::new(
-                Ipv4Addr::new(a[4], a[5], a[6], a[7]).into(),
-                u16::from_be_bytes([a[2], a[3]]),
-            ));
+    let mut body = body(bytes, 0x0101)?;
+    let mut other = None;
+    while !body.is_empty() {
+        let (kind, a) = take_attribute(&mut body)?;
+        if kind == 0x802c && a.len() == 8 && a[1] == 1 {
+            other.get_or_insert_with(|| {
+                SocketAddr::new(
+                    Ipv4Addr::new(a[4], a[5], a[6], a[7]).into(),
+                    u16::from_be_bytes([a[2], a[3]]),
+                )
+            });
         }
-        offset += (len + 3) & !3;
     }
-    None
+    other
 }
 pub fn transaction(bytes: &[u8]) -> Option<[u8; 12]> {
     if bytes.len() >= 20 && bytes[0] & 0xc0 == 0 && bytes[4..8] == COOKIE.to_be_bytes() {
@@ -98,21 +114,14 @@ pub fn parse_response(bytes: &[u8], expected: &[u8; 12]) -> Result<SocketAddr> {
         bytes.len() >= 20 && bytes[..2] == [1, 1] && transaction(bytes).as_ref() == Some(expected),
         "unmatched STUN response"
     );
-    let length = u16::from_be_bytes(bytes[2..4].try_into()?) as usize;
-    ensure!(
-        length % 4 == 0 && length + 20 == bytes.len(),
-        "invalid STUN length"
-    );
-    let mut offset = 20;
+    let mut body = body(bytes, 0x0101).context("invalid STUN length")?;
     let mut mapped = None;
-    while offset + 4 <= bytes.len() {
-        let kind = u16::from_be_bytes(bytes[offset..offset + 2].try_into()?);
-        let len = u16::from_be_bytes(bytes[offset + 2..offset + 4].try_into()?) as usize;
-        offset += 4;
-        ensure!(offset + len <= bytes.len(), "truncated STUN attribute");
+    let mut xor_mapped = None;
+    while !body.is_empty() {
+        let (kind, a) = take_attribute(&mut body).context("truncated STUN attribute")?;
         if kind == 0x20 || kind == 1 {
-            ensure!(len == 8 || len == 20, "invalid XOR-MAPPED-ADDRESS");
-            let a = &bytes[offset..offset + len];
+            let len = a.len();
+            ensure!(len == 8 || len == 20, "invalid mapped address");
             let port =
                 u16::from_be_bytes(a[2..4].try_into()?) ^ if kind == 0x20 { 0x2112 } else { 0 };
             let ip = match (a[1], len) {
@@ -135,19 +144,23 @@ pub fn parse_response(bytes: &[u8], expected: &[u8; 12]) -> Result<SocketAddr> {
                 port > 0 && !ip.is_unspecified() && !ip.is_multicast(),
                 "invalid STUN address"
             );
+            let ep = SocketAddr::new(ip, port);
             if kind == 0x20 {
-                return Ok(SocketAddr::new(ip, port));
+                xor_mapped.get_or_insert(ep);
+            } else {
+                mapped.get_or_insert(ep);
             }
-            mapped = Some(SocketAddr::new(ip, port));
         }
-        offset += (len + 3) & !3;
     }
-    mapped.ok_or_else(|| anyhow::anyhow!("STUN response has no mapped address"))
+    xor_mapped.or(mapped).context("missing mapped address")
 }
 
 /// Incremental parser for STUN Binding Success responses over a TCP stream.
 /// Returns `Ok(None)` when more bytes are needed, `Ok(Some((addr, consumed)))` on complete frame.
-pub fn parse_tcp_response(bytes: &[u8], expected: &[u8; 12]) -> Result<Option<(SocketAddr, usize)>> {
+pub fn parse_tcp_response(
+    bytes: &[u8],
+    expected: &[u8; 12],
+) -> Result<Option<(SocketAddr, usize)>> {
     if bytes.len() < 20 {
         return Ok(None);
     }
@@ -161,9 +174,7 @@ pub fn parse_tcp_response(bytes: &[u8], expected: &[u8; 12]) -> Result<Option<(S
     Ok(Some((mapped, total)))
 }
 
-/// Wraps an encrypted D2D frame inside a standard RFC 5389 STUN Binding Indication
-/// (`0x0011`) with a `DATA` (`0x0013`) attribute. First byte is `0x00`, so bit `0x40`
-/// remains clear and never collides with QUIC packets on `SharedUdp`.
+/// Legacy private D2D envelope using a STUN header and a DATA attribute.
 pub fn wrap_indication(payload: &[u8]) -> Vec<u8> {
     let padded_attr = (payload.len() + 3) & !3;
     let body_len = 4 + padded_attr;
@@ -183,28 +194,15 @@ pub fn wrap_indication(payload: &[u8]) -> Vec<u8> {
 
 /// Extracts the inner `DATA` (`0x0013`) payload from a STUN Binding Indication (`0x0011`).
 pub fn unwrap_indication(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < 24
-        || bytes[..2] != BINDING_INDICATION.to_be_bytes()
-        || bytes[4..8] != COOKIE.to_be_bytes()
-    {
-        return None;
-    }
-    let body_len = u16::from_be_bytes(bytes[2..4].try_into().ok()?) as usize;
-    if body_len % 4 != 0 || 20 + body_len != bytes.len() {
-        return None;
-    }
-    let mut offset = 20;
-    while offset + 4 <= bytes.len() {
-        let kind = u16::from_be_bytes(bytes[offset..offset + 2].try_into().ok()?);
-        let len = u16::from_be_bytes(bytes[offset + 2..offset + 4].try_into().ok()?) as usize;
-        offset += 4;
-        let data = bytes.get(offset..offset + len)?;
+    let mut body = body(bytes, BINDING_INDICATION)?;
+    let mut payload = None;
+    while !body.is_empty() {
+        let (kind, data) = take_attribute(&mut body)?;
         if kind == ATTR_DATA {
-            return Some(data);
+            payload.get_or_insert(data);
         }
-        offset += (len + 3) & !3;
     }
-    None
+    payload
 }
 
 #[cfg(test)]
@@ -253,7 +251,8 @@ mod tests {
         let (id, request) = change_request(true, true);
         assert_eq!(transaction(&request), Some(id));
         assert_eq!(&request[20..], &[0, 3, 0, 4, 0, 0, 0, 6]);
-        let (_, mut response) = binding_request();
+        let mut response = binding_response(&id, "203.0.113.1:40000".parse().unwrap());
+        response[2..4].copy_from_slice(&24u16.to_be_bytes());
         response.extend_from_slice(&[0x80, 0x2c, 0, 8, 0, 1, 0x0d, 0x96, 203, 0, 113, 9]);
         assert_eq!(
             other_address(&response),
@@ -261,6 +260,20 @@ mod tests {
         );
         response.pop();
         assert!(other_address(&response).is_none());
+    }
+    #[test]
+    fn complete_attribute_boundaries_are_required_after_a_valid_first_attribute() {
+        let id = [7; 12];
+        let mut response = binding_response(&id, "203.0.113.7:40000".parse().unwrap());
+        response.extend_from_slice(&[0x80, 0x2c, 0, 8]);
+        response[2..4].copy_from_slice(&16u16.to_be_bytes());
+        assert!(parse_response(&response, &id).is_err());
+        assert!(other_address(&response).is_none());
+        let mut private = wrap_indication(b"valid");
+        private.extend_from_slice(&[0, 1, 0, 10]);
+        let length = (private.len() - 20) as u16;
+        private[2..4].copy_from_slice(&length.to_be_bytes());
+        assert!(unwrap_indication(&private).is_none());
     }
     #[test]
     fn stun_indication_roundtrips_and_keeps_quic_bit_clear() {

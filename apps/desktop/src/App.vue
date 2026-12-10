@@ -28,7 +28,7 @@ const natDetail = computed(() => online.value && state.value.nat_detail ? state.
 const state = ref<Snapshot>(initialSnapshot()), error = ref(''), submitting = ref(false), ipOpen = ref(false), expanded = ref<string | null>(null)
 const ipDraft = reactive(defaultIp()), dnsDraft = ref(''), ipError = ref(''), vpnPreparing = ref(false)
 const devModeDraft = ref<'tun' | 'tap'>('tun'), bridgeDraft = ref(''), advertiseExitDraft = ref(false), exitModeDraft = ref<'none' | 'auto' | 'custom'>('none'), exitTargetDraft = ref('')
-const appVersion = ref('0.2.3')
+const appVersion = ref('0.2.4')
 const clientVersionDisplay = computed(() => state.value.client_version || appVersion.value)
 const relayVersionDisplay = computed(() => state.value.relay_version || '')
 const relayHostDisplay = computed(() => {

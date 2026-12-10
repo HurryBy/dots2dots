@@ -37,9 +37,14 @@ pub enum TcpPunchRole {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TcpPunchSync {
     pub round: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<u64>,
     pub candidates: Vec<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stable_endpoint: Option<SocketAddr>,
+    /// Exact listener endpoint from a current lease or corroborated TCP observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse_listener: Option<SocketAddr>,
     #[serde(default)]
     pub role_hint: TcpPunchRole,
     #[serde(default)]
@@ -48,29 +53,139 @@ pub struct TcpPunchSync {
     pub sync_ack: bool,
 }
 
+impl TcpPunchSync {
+    pub fn advertised_listener(
+        &self,
+        leased: Option<SocketAddr>,
+        advertised: &[SocketAddr],
+        eligible: impl Fn(&SocketAddr) -> bool,
+    ) -> Option<SocketAddr> {
+        self.reverse_listener
+            .into_iter()
+            .chain(leased)
+            .find(|ep| advertised.contains(ep) && eligible(ep))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TcpStunSample {
     pub local: SocketAddr,
     pub server: SocketAddr,
     pub mapped: SocketAddr,
     pub at: Instant,
+    pub binding_observer: bool,
 }
 
 impl TcpStunSample {
-    fn new(local: SocketAddr, server: SocketAddr, mapped: SocketAddr) -> Self {
+    fn new(
+        local: SocketAddr,
+        server: SocketAddr,
+        mapped: SocketAddr,
+        binding_observer: bool,
+    ) -> Self {
         Self {
             local,
             server,
             mapped,
             at: Instant::now(),
+            binding_observer,
         }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct TcpObservations(Vec<TcpStunSample>);
+pub(crate) struct TcpObservations {
+    samples: Vec<TcpStunSample>,
+    last_refresh: Option<Instant>,
+}
 
 impl TcpObservations {
+    /// Put the most recently measured endpoint on each WAN ahead of older hints.
+    pub fn order_candidates(&self, candidates: &mut [SocketAddr], preferred: Option<IpAddr>) {
+        let mut by_wan = HashMap::new();
+        for sample in self
+            .samples
+            .iter()
+            .rev()
+            .filter(|s| s.at.elapsed() <= Duration::from_secs(120))
+        {
+            by_wan.entry(sample.mapped.ip()).or_insert(sample.mapped);
+        }
+        candidates.sort_by_key(|a| {
+            (
+                by_wan.get(&a.ip()) != Some(a),
+                Some(a.ip()) != preferred,
+                !a.is_ipv4(),
+            )
+        });
+    }
+
+    /// Recheck up to two previously responsive TCP STUN observers using the
+    /// listening port. A successful direct path cancels this round's sampling.
+    pub fn refresh_before_next_round(
+        &mut self,
+        local: SocketAddr,
+        at: tokio::time::Instant,
+        events: mpsc::Sender<NetworkEvent>,
+        network: CancellationToken,
+        direct: CancellationToken,
+    ) {
+        if self
+            .last_refresh
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+        {
+            return;
+        }
+        let mut seen_wans = HashSet::new();
+        let servers: Vec<_> = self
+            .samples
+            .iter()
+            .rev()
+            .filter(|s| {
+                s.binding_observer && s.local == local && s.at.elapsed() <= Duration::from_secs(120)
+            })
+            .filter(|s| seen_wans.insert(s.mapped.ip()))
+            .take(2)
+            .map(|s| s.server)
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
+        self.last_refresh = Some(Instant::now());
+        tokio::spawn(async move {
+            let refresh = async {
+                tokio::time::sleep_until(at).await;
+                let mut requests = tokio::task::JoinSet::new();
+                for server in servers {
+                    requests.spawn(async move {
+                        Some(TcpStunSample::new(
+                            local,
+                            server,
+                            query_tcp_stun_once(local, server).await?,
+                            true,
+                        ))
+                    });
+                }
+                while let Some(result) = requests.join_next().await {
+                    if let Ok(Some(sample)) = result {
+                        let _ = events
+                            .send(NetworkEvent::TcpStun {
+                                sample,
+                                network: network.clone(),
+                            })
+                            .await;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = network.cancelled() => {},
+                _ = direct.cancelled() => {},
+                _ = refresh => {},
+            }
+        });
+    }
+
     pub fn record(&mut self, sample: TcpStunSample, profile: &mut NatProfile) {
         if !profile.tcp_public.contains(&sample.mapped) {
             if profile.tcp_public.len() == 12 {
@@ -82,21 +197,21 @@ impl TcpObservations {
             return;
         }
         if self
-            .0
+            .samples
             .iter()
             .any(|s| s.local == sample.local && s.server == sample.server && s.at > sample.at)
         {
             return;
         }
-        self.0.retain(|s| {
+        self.samples.retain(|s| {
             s.local == sample.local
                 && s.server != sample.server
                 && sample.at.saturating_duration_since(s.at) <= Duration::from_secs(120)
         });
-        self.0.push(sample);
-        self.0.sort_by_key(|s| s.at);
-        if self.0.len() > 32 {
-            self.0.remove(0);
+        self.samples.push(sample);
+        self.samples.sort_by_key(|s| s.at);
+        if self.samples.len() > 32 {
+            self.samples.remove(0);
         }
 
         // Attribute port sequences to one public IPv4, and count independent TCP
@@ -104,7 +219,7 @@ impl TcpObservations {
         // provides the single set of hints supported by the current wire profile.
         let mut by_wan: std::collections::BTreeMap<IpAddr, Vec<&TcpStunSample>> =
             Default::default();
-        for s in &self.0 {
+        for s in &self.samples {
             by_wan.entry(s.mapped.ip()).or_default().push(s);
         }
         let Some(group) = by_wan.values().max_by_key(|g| {
@@ -163,16 +278,18 @@ impl TcpObservations {
     }
 
     pub fn confirmed_endpoint(&self, preferred: Option<IpAddr>) -> Option<SocketAddr> {
-        self.0
+        let now = Instant::now();
+        let recent =
+            |s: &TcpStunSample| now.saturating_duration_since(s.at) <= Duration::from_secs(120);
+        self.samples
             .iter()
+            .filter(|s| recent(s))
             .filter(|s| {
-                self.0
-                    .iter()
-                    .any(|other| other.mapped == s.mapped && other.server.ip() != s.server.ip())
-                    && !self
-                        .0
-                        .iter()
-                        .any(|other| other.mapped.ip() == s.mapped.ip() && other.mapped != s.mapped)
+                self.samples.iter().any(|other| {
+                    recent(other) && other.mapped == s.mapped && other.server.ip() != s.server.ip()
+                }) && !self.samples.iter().any(|other| {
+                    recent(other) && other.mapped.ip() == s.mapped.ip() && other.mapped != s.mapped
+                })
             })
             .max_by_key(|s| (Some(s.mapped.ip()) == preferred, s.at))
             .map(|s| s.mapped)
@@ -188,6 +305,7 @@ pub struct TcpPunchParams {
     pub tcp_port: u16,
     pub role: TcpPunchRole,
     pub peer_stable: Option<SocketAddr>,
+    pub reverse_listener: Option<SocketAddr>,
     pub targets: Vec<SocketAddr>,
     pub suppressed_targets: HashSet<SocketAddr>,
     pub initial_delay: Duration,
@@ -266,6 +384,9 @@ async fn query_tcp_stun_once(local_bind: SocketAddr, server: SocketAddr) -> Opti
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Ok(Some((ep, _))) = stun::parse_tcp_response(&buf, &txid) {
+            // This dedicated one-transaction connection has consumed its complete
+            // reply. Release the observer tuple for the next listener-port sample.
+            let _ = SockRef::from(&stream).set_linger(Some(Duration::ZERO));
             return Some(canonical(ep)).filter(|ep| public_ip(ep.ip()));
         }
     }
@@ -337,7 +458,7 @@ pub fn spawn_tcp_stun(
                         if let Some(ep) =
                             query_relay_whoami_http(bind_v4, relay_addr, &host).await
                         {
-                            out.push(TcpStunSample::new(bind_v4, relay_addr, ep));
+                            out.push(TcpStunSample::new(bind_v4, relay_addr, ep, false));
                         } else {
                             // If the first SYN/connect dropped before establishing a 5-tuple,
                             // retry once after a brief backoff.
@@ -345,7 +466,7 @@ pub fn spawn_tcp_stun(
                             if let Some(ep) =
                                 query_relay_whoami_http(bind_v4, relay_addr, &host).await
                             {
-                                out.push(TcpStunSample::new(bind_v4, relay_addr, ep));
+                                out.push(TcpStunSample::new(bind_v4, relay_addr, ep, false));
                             }
                         }
                         (true, out)
@@ -358,7 +479,7 @@ pub fn spawn_tcp_stun(
                     let addrs = net_env::resolve_clean(server_host, local_v4).await;
                     if let Some(v4_srv) = addrs.iter().copied().find(|a| a.is_ipv4()) {
                         if let Some(ep) = query_tcp_stun_once(bind_v4, v4_srv).await {
-                            out.push(TcpStunSample::new(bind_v4, v4_srv, ep));
+                            out.push(TcpStunSample::new(bind_v4, v4_srv, ep, true));
                         }
                     }
                     if let (Some(v6_local), Some(v6_srv)) =
@@ -366,7 +487,7 @@ pub fn spawn_tcp_stun(
                     {
                         let bind_v6 = SocketAddr::new(IpAddr::V6(v6_local), tcp_port);
                         if let Some(ep) = query_tcp_stun_once(bind_v6, v6_srv).await {
-                            out.push(TcpStunSample::new(bind_v6, v6_srv, ep));
+                            out.push(TcpStunSample::new(bind_v6, v6_srv, ep, true));
                         }
                     }
                     (false, out)
@@ -625,15 +746,59 @@ pub fn spawn_tcp_punch(
     events: mpsc::Sender<NetworkEvent>,
     cancel: CancellationToken,
 ) {
-    if params.tcp_port == 0 || (params.targets.is_empty() && params.peer_stable.is_none()) {
+    if params.tcp_port == 0
+        || (params.targets.is_empty()
+            && params.peer_stable.is_none()
+            && params.reverse_listener.is_none())
+    {
         return;
     }
+    let fire_at = tokio::time::Instant::now() + params.initial_delay;
     let wave_cancel = cancel.child_token();
     tokio::spawn(async move {
-        // Deterministic `fire_at` barrier: both peers align `fire_at` via relay-RTT-compensated
-        // `TcpPunchSync.fire_after_ms` so Step 1 Low-TTL pinhole creation finishes *before*
-        // `fire_at` and Step 2 SYN waves cross in flight simultaneously within ±10ms.
-        let fire_at = tokio::time::Instant::now() + params.initial_delay;
+        // One ordinary connection can use the peer's existing listener immediately.
+        // Its TCP handshake only registers a route. The normal encrypted exchange
+        // decides reachability and cancels the simultaneous-open fallback.
+        if let Some(listener) = params.reverse_listener {
+            let events = events.clone();
+            let cancel = cancel.clone();
+            let confirmed = params.direct_established.clone();
+            let local_v4 = params.local_v4;
+            let peer = params.peer;
+            let round = params.round;
+            tokio::spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = confirmed.cancelled() => return,
+                    result = tokio::time::timeout(Duration::from_millis(1800), net_env::connect_tcp_direct(listener, local_v4, None)) => result,
+                };
+                let (local, outcome) = match result {
+                    Ok(Ok(stream)) => {
+                        let local = stream.local_addr().ok().map(canonical);
+                        match transport::spawn_tcp(stream, events.clone(), cancel) {
+                            Ok(route) => {
+                                if events
+                                    .send(NetworkEvent::RouteReady { peer, route })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                (local, "stream_registered".to_owned())
+                            }
+                            Err(e) => (local, e.to_string()),
+                        }
+                    }
+                    Ok(Err(e)) => (None, e.to_string()),
+                    Err(_) => (None, "connect_timeout".to_owned()),
+                };
+                let _ = events.send(NetworkEvent::Diagnostic {
+                    kind: "tcp_reverse_dial".into(),
+                    detail: serde_json::json!({"peer":peer.to_string(), "round":round, "listener":listener, "local":local, "outcome":outcome}),
+                }).await;
+            });
+        }
         let bind_v4 = SocketAddr::new(
             IpAddr::V4(params.local_v4.unwrap_or(Ipv4Addr::UNSPECIFIED)),
             params.tcp_port,
@@ -706,7 +871,7 @@ pub fn spawn_tcp_punch(
                 params.peer_stable.or_else(|| params.targets.first().copied())
             {
                 let local_v4 = params.local_v4;
-                for idx in 0..24u64 {
+                for idx in u64::from(params.reverse_listener.is_some())..24 {
                     let sub_wave = idx / 12;
                     let jitter_ms = rand::thread_rng().gen_range(0..20u64);
                     let delay = Duration::from_millis(25 + sub_wave * 120 + jitter_ms);
@@ -799,8 +964,8 @@ pub fn spawn_tcp_punch(
             for &primary in params
                 .targets
                 .iter()
-                .filter(|t| !params.suppressed_targets.contains(t))
-                .take(2)
+                .filter(|t| !params.suppressed_targets.contains(t) && Some(**t) != params.reverse_listener)
+                .take(2 - usize::from(params.reverse_listener.is_some()))
             {
                 let child = wave_cancel.clone();
                 connect_set.spawn(async move {
@@ -870,6 +1035,8 @@ pub fn spawn_tcp_punch(
                 }
             }
         }
+        let mut listener_targets: Vec<_> = dialed.lock().unwrap().iter().copied().collect();
+        listener_targets.sort_unstable();
         let _ = events
             .send(NetworkEvent::Diagnostic {
                 kind: "tcp_punch_wave_result".into(),
@@ -879,7 +1046,9 @@ pub fn spawn_tcp_punch(
                     "peer_stable": params.peer_stable,
                     "targets_count": params.targets.len(),
                     "round": params.round,
-                    "listener_targets_attempted": dialed.lock().unwrap().len(),
+                    "listener_targets_attempted": listener_targets.len(),
+                    "listener_targets": listener_targets,
+                    "reverse_listener": params.reverse_listener,
                     "suppressed_count": params.suppressed_targets.len(),
                     "targets_sample": params.targets.iter().take(6).collect::<Vec<_>>(),
                     "connected": !established_remotes.is_empty(),
@@ -915,6 +1084,7 @@ pub fn spawn_simultaneous_open(
             tcp_port,
             role: TcpPunchRole::Simultaneous,
             peer_stable: None,
+            reverse_listener: None,
             targets,
             suppressed_targets: HashSet::new(),
             initial_delay,
@@ -932,6 +1102,129 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reverse_listener_requires_an_exact_advertised_endpoint_and_accepts_legacy_sync() {
+        let mut sync: TcpPunchSync = serde_json::from_str(
+            r#"{"round":3,"candidates":[],"stable_endpoint":"127.0.0.1:3000"}"#,
+        )
+        .unwrap();
+        let listener: SocketAddr = "127.0.0.1:3000".parse().unwrap();
+        assert!(sync.scope.is_none());
+        assert_eq!(sync.advertised_listener(None, &[listener], |_| true), None);
+        sync.reverse_listener = Some("127.0.0.1:3001".parse().unwrap());
+        assert_eq!(sync.advertised_listener(None, &[listener], |_| true), None);
+        assert_eq!(
+            sync.advertised_listener(Some(listener), &[listener], |_| true),
+            Some(listener)
+        );
+        assert_eq!(
+            sync.advertised_listener(Some(listener), &[listener], |_| false),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_tcp_mapping_is_resampled_from_the_live_listener_before_the_next_round() {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listener = reusable_tcp_socket(bind, None).unwrap().listen(8).unwrap();
+        let local = listener.local_addr().unwrap();
+        let observer = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let server = observer.local_addr().unwrap();
+        let old = SocketAddr::from(([198, 51, 100, 31], 35000));
+        let new = SocketAddr::from(([198, 51, 100, 31], 40000));
+        let task = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            for mapped in [old, new] {
+                let (mut stream, source) = observer.accept().await.unwrap();
+                assert_eq!(source, local);
+                let mut request = [0; 20];
+                stream.read_exact(&mut request).await.unwrap();
+                let id = stun::parse_binding_request(&request).unwrap();
+                stream
+                    .write_all(&stun::binding_response(&id, mapped))
+                    .await
+                    .unwrap();
+                streams.push(stream);
+            }
+        });
+        let mut observations = TcpObservations::default();
+        let mut profile = NatProfile::default();
+        let first = query_tcp_stun_once(local, server).await.unwrap();
+        assert_eq!(first, old);
+        observations.record(TcpStunSample::new(local, server, first, true), &mut profile);
+        let (events, mut rx) = mpsc::channel(4);
+        observations.refresh_before_next_round(
+            local,
+            tokio::time::Instant::now(),
+            events,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        let Some(NetworkEvent::TcpStun { sample, .. }) =
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("listener port could not be measured again with the same observer");
+        };
+        assert_eq!(sample.mapped, new);
+        observations.record(sample, &mut profile);
+        observations.order_candidates(&mut profile.tcp_public, None);
+        assert_eq!(profile.tcp_public, vec![new, old]);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_tcp_listener_is_dialed_before_the_barrier_and_raw_accept_keeps_the_fallback()
+    {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let local_listener = reusable_tcp_socket(bind, None).unwrap().listen(8).unwrap();
+        let tcp_port = local_listener.local_addr().unwrap().port();
+        let mapped = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let fallback = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let cancel = CancellationToken::new();
+        let (events, mut rx) = mpsc::channel(16);
+        let advertised = mapped.local_addr().unwrap();
+        spawn_tcp_punch(
+            TcpPunchParams {
+                round: 3,
+                peer: NodeId([5; 16]),
+                local_v4: Some(Ipv4Addr::LOCALHOST),
+                local_v6: None,
+                tcp_port,
+                role: TcpPunchRole::Simultaneous,
+                peer_stable: Some(advertised),
+                reverse_listener: Some(advertised),
+                targets: vec![fallback.local_addr().unwrap()],
+                suppressed_targets: HashSet::new(),
+                initial_delay: Duration::from_millis(1000),
+                use_low_ttl: false,
+                double_nat: false,
+                direct_established: cancel.child_token(),
+            },
+            events,
+            cancel.clone(),
+        );
+        let (_raw_stream, _) = tokio::time::timeout(Duration::from_millis(650), mapped.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let ready = tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(ready, Some(NetworkEvent::RouteReady { route, .. }) if route.key().endpoint == advertised.to_string())
+        );
+        // No encrypted reply on the raw connection. Keep dialing the coordinated
+        // fallback using the exact source port of the active application listener.
+        let (_, source) = tokio::time::timeout(Duration::from_secs(3), fallback.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.port(), tcp_port);
+        cancel.cancel();
+    }
+
+    #[test]
     fn tcp_stability_requires_independent_observers_and_drift_uses_one_wan() {
         let mut observations = TcpObservations::default();
         let mut profile = NatProfile::default();
@@ -941,6 +1234,7 @@ mod tests {
             server: SocketAddr::from(([192, 0, 2, observer], 3478)),
             mapped: SocketAddr::from(([198, 51, 100, wan], port)),
             at: start + Duration::from_secs(seconds),
+            binding_observer: true,
         };
         for t in [0, 1] {
             observations.record(sample(1, 1, 7448, t), &mut profile);
@@ -1017,6 +1311,7 @@ mod tests {
                 tcp_port,
                 role: TcpPunchRole::Simultaneous,
                 peer_stable: None,
+                reverse_listener: None,
                 targets,
                 suppressed_targets: HashSet::new(),
                 initial_delay: Duration::ZERO,
@@ -1169,6 +1464,7 @@ mod tests {
                 tcp_port: cone_port,
                 role: TcpPunchRole::ConeOpener,
                 peer_stable: None,
+                reverse_listener: None,
                 targets: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sym_port)],
                 suppressed_targets: HashSet::new(),
                 initial_delay: Duration::from_millis(5),
@@ -1188,6 +1484,7 @@ mod tests {
                 tcp_port: sym_port,
                 role: TcpPunchRole::SymmetricDialer,
                 peer_stable: Some(cone_ep),
+                reverse_listener: None,
                 targets: vec![cone_ep],
                 suppressed_targets: HashSet::new(),
                 initial_delay: Duration::from_millis(5),
@@ -1259,6 +1556,7 @@ mod tests {
                 tcp_port: addr_a.port(),
                 role: TcpPunchRole::Simultaneous,
                 peer_stable: None,
+                reverse_listener: None,
                 targets: vec![fake_proxy_addr, addr_b],
                 suppressed_targets: HashSet::new(),
                 initial_delay: Duration::from_millis(15),
@@ -1278,6 +1576,7 @@ mod tests {
                 tcp_port: addr_b.port(),
                 role: TcpPunchRole::Simultaneous,
                 peer_stable: None,
+                reverse_listener: None,
                 targets: vec![addr_a],
                 suppressed_targets: HashSet::new(),
                 initial_delay: Duration::from_millis(15),

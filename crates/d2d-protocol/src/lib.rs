@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod frame;
 pub mod path;
 pub mod replay;
+pub mod rendezvous;
 pub mod stun;
 
 pub use ipnet::{Ipv4Net, Ipv6Net};

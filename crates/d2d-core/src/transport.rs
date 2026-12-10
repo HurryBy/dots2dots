@@ -27,6 +27,10 @@ use tokio_util::{
 #[derive(Clone)]
 pub enum Route {
     Udp(SocketAddr),
+    UdpFrom {
+        address: SocketAddr,
+        local_ip: IpAddr,
+    },
     PunchedUdp {
         socket: Arc<tokio::net::UdpSocket>,
         address: SocketAddr,
@@ -43,9 +47,33 @@ pub enum Route {
     RelayTcp,
 }
 impl Route {
+    pub(crate) fn received_udp(address: SocketAddr, dst: Option<IpAddr>) -> Self {
+        let address = canonical(address);
+        let local_ip = dst.map(|ip| canonical(SocketAddr::new(ip, 0)).ip());
+        let usable = local_ip.filter(|ip| {
+            ip.is_ipv4() == address.is_ipv4()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+                // RecvMeta carries an IP without the link-local interface scope.
+                && !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+        });
+        usable.map_or(Self::Udp(address), |local_ip| Self::UdpFrom { address, local_ip })
+    }
+
+    pub(crate) fn main_udp(&self) -> Option<(SocketAddr, Option<IpAddr>)> {
+        match *self {
+            Self::Udp(address) => Some((address, None)),
+            Self::UdpFrom { address, local_ip } => Some((address, Some(local_ip))),
+            _ => None,
+        }
+    }
+
     pub fn key(&self) -> PathKey {
         match self {
-            Self::Udp(a) => PathKey::new(PathKind::Udp, a),
+            // A reply supplying the local address still confirms the same shared
+            // socket and remote endpoint as the original outgoing check.
+            Self::Udp(a) | Self::UdpFrom { address: a, .. } => PathKey::new(PathKind::Udp, a),
             Self::PunchedUdp { socket, address } => {
                 let mut key = PathKey::new(PathKind::Udp, address);
                 if let Ok(local) = socket.local_addr() {
@@ -132,6 +160,7 @@ pub enum NetworkEvent {
         generation: u64,
         sockets: Vec<Arc<tokio::net::UdpSocket>>,
         candidates: Vec<SocketAddr>,
+        bound_candidates: Vec<(SocketAddr, SocketAddr)>,
         sniper_endpoint: Option<SocketAddr>,
         stun_verified: bool,
         permits: Vec<tokio::sync::OwnedSemaphorePermit>,
@@ -144,6 +173,13 @@ pub enum NetworkEvent {
     PunchFire {
         peer: d2d_protocol::frame::NodeId,
         generation: u64,
+    },
+    PairPulse {
+        peer: d2d_protocol::frame::NodeId,
+        local_generation: u64,
+        remote_generation: u64,
+        transaction: u64,
+        index: u8,
     },
     PunchMeasured {
         request: crate::punch_renewal::Measurement,

@@ -1,12 +1,13 @@
-//! D2D datagrams, STUN and QUIC share one real UDP socket and NAT mapping.
-//! The underlying Quinn UDP adapter preserves GRO/GSO and serializes Windows
-//! segmentation socket options for BOTH raw datagrams and QUIC transmits.
+//! D2D datagrams, STUN and QUIC share one local UDP socket and port.
+//! The NAT's public mapping can depend on the destination.
+//! One Tokio registration and one Quinn UDP state own all sends and receives.
+//! Raw datagrams report OS send errors; Quinn applies its own retry semantics.
 use crate::transport::{NetworkEvent, Route, canonical};
 use bytes::Bytes;
 use d2d_protocol::{MAX_FRAME, crypto, frame, stun};
 use quinn::{
-    AsyncUdpSocket, Runtime, UdpPoller,
-    udp::{RecvMeta, Transmit},
+    AsyncUdpSocket, UdpPoller,
+    udp::{RecvMeta, Transmit, UdpSocketState},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,27 +15,38 @@ use std::{
     io::{self, IoSliceMut},
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll, ready},
 };
-use tokio::{net::UdpSocket, sync::mpsc};
-use tokio_util::sync::CancellationToken;
+use tokio::{io::Interest, net::UdpSocket, sync::mpsc};
+use tokio_util::sync::{CancellationToken, ReusableBoxFuture};
 
 pub(crate) type StunTransactions = Arc<Mutex<HashMap<[u8; 12], SocketAddr>>>;
 
-pub(crate) fn take_stun_response(
+pub(crate) fn dispatch_stun_response(
     pending: &StunTransactions,
     packet: &[u8],
     source: SocketAddr,
-) -> Option<SocketAddr> {
-    let id = stun::transaction(packet)?;
+    deliver: impl FnOnce(SocketAddr) -> bool,
+) -> bool {
+    let Some(id) = stun::transaction(packet) else {
+        return false;
+    };
     let mut entries = pending.lock().unwrap();
     if entries.get(&id) != Some(&source) {
-        return None;
+        return false;
     }
-    let mapped = stun::parse_response(packet, &id).ok()?;
-    entries.remove(&id);
-    Some(mapped)
+    let Ok(mapped) = stun::parse_response(packet, &id) else {
+        return false;
+    };
+    // A full receiver must leave the original transaction open for its timed retry.
+    if deliver(mapped) {
+        entries.remove(&id);
+    }
+    true
 }
 
 /// A secondary IPv4 interface has its own NAT mapping and a single packet reader.
@@ -126,11 +138,29 @@ struct Receiver {
     quic: VecDeque<Pending>,
 }
 pub struct SharedUdp {
-    inner: Arc<dyn AsyncUdpSocket>,
+    socket: UdpSocket,
+    state: UdpSocketState,
     address: SocketAddr,
     receiver: Mutex<Receiver>,
     events: mpsc::Sender<NetworkEvent>,
     stun: Arc<Mutex<HashMap<[u8; 12], SocketAddr>>>,
+    send_errors: AtomicU64,
+    queue_drops: AtomicU64,
+}
+
+#[derive(Debug)]
+struct WriteReady {
+    udp: Arc<SharedUdp>,
+    wait: ReusableBoxFuture<'static, io::Result<()>>,
+}
+
+impl UdpPoller for WriteReady {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = ready!(self.wait.poll(cx));
+        let next = self.udp.clone().wait_writable();
+        self.wait.set(next);
+        Poll::Ready(result)
+    }
 }
 impl fmt::Debug for SharedUdp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -146,9 +176,10 @@ impl SharedUdp {
         stun: Arc<Mutex<HashMap<[u8; 12], SocketAddr>>>,
     ) -> io::Result<Arc<Self>> {
         let address = socket.local_addr()?;
-        let inner = quinn::TokioRuntime.wrap_udp_socket(socket)?;
+        let state = UdpSocketState::new((&socket).into())?;
         Ok(Arc::new(Self {
-            inner,
+            socket: UdpSocket::from_std(socket)?,
+            state,
             address,
             receiver: Mutex::new(Receiver {
                 scratch: vec![0; 65536],
@@ -156,6 +187,8 @@ impl SharedUdp {
             }),
             events,
             stun,
+            send_errors: AtomicU64::new(0),
+            queue_drops: AtomicU64::new(0),
         }))
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -169,85 +202,144 @@ impl SharedUdp {
         }
         address
     }
-    pub async fn send_to(self: &Arc<Self>, bytes: &[u8], address: SocketAddr) -> io::Result<usize> {
+    pub async fn send_to(&self, bytes: &[u8], address: SocketAddr) -> io::Result<usize> {
         self.send_to_from(bytes, address, None).await
     }
     pub async fn send_to_from(
-        self: &Arc<Self>,
+        &self,
         bytes: &[u8],
         address: SocketAddr,
         src_ip: Option<IpAddr>,
     ) -> io::Result<usize> {
-        let transmit = Transmit {
+        let mut transmit = Transmit {
             destination: self.map_addr(address),
             ecn: None,
             contents: bytes,
             segment_size: None,
             src_ip,
         };
-        let mut poller = None;
-        loop {
-            match self.inner.try_send(&transmit) {
-                Ok(()) => return Ok(bytes.len()),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let poller =
-                        poller.get_or_insert_with(|| self.inner.clone().create_io_poller());
-                    futures_util::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
-                }
-                Err(error) => return Err(error),
-            }
+        let mut sent = self.send_raw(&transmit).await;
+        if let Err(error) = &sent
+            && src_ip.is_some()
+            && matches!(
+                error.kind(),
+                io::ErrorKind::AddrNotAvailable | io::ErrorKind::InvalidInput
+            )
+        {
+            // The interface may have lost this address since receiving the packet.
+            // The original route through the same socket may still be reachable.
+            self.note_send_error("udp_source_unavailable", address, src_ip, error);
+            transmit.src_ip = None;
+            sent = self.send_raw(&transmit).await;
+        }
+        if let Err(error) = &sent {
+            self.note_send_error("udp_send_error", address, transmit.src_ip, error);
+        }
+        sent.map(|()| bytes.len())
+    }
+    async fn send_raw(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        self.socket
+            .async_io(Interest::WRITABLE, || {
+                self.state.try_send((&self.socket).into(), transmit)
+            })
+            .await
+    }
+    fn note_send_error(
+        &self,
+        kind: &str,
+        address: SocketAddr,
+        src_ip: Option<IpAddr>,
+        error: &io::Error,
+    ) {
+        let total = self
+            .send_errors
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if total.is_power_of_two() {
+            let _ = self.events.try_send(NetworkEvent::Diagnostic {
+                kind: kind.into(),
+                detail: serde_json::json!({"total":total,"destination":canonical(address),
+                    "local_port":self.address.port(),"source_ip":src_ip,"error":error.to_string(),"os_error":error.raw_os_error()}),
+            });
         }
     }
-    fn route_plain(&self, packet: &[u8], source: SocketAddr) {
+    async fn wait_writable(self: Arc<Self>) -> io::Result<()> {
+        self.socket.writable().await
+    }
+    pub(crate) fn io_counters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "os_send_errors": self.send_errors.load(Ordering::Relaxed),
+            "receive_queue_drops": self.queue_drops.load(Ordering::Relaxed),
+        })
+    }
+    fn enqueue_datagram(&self, event: NetworkEvent) -> bool {
+        match self.events.try_send(event) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.queue_drops.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+    fn route_plain(&self, packet: &[u8], source: SocketAddr, destination_ip: Option<IpAddr>) {
         let source = canonical(source);
         if let Some(inner) = stun::unwrap_indication(packet) {
             if inner.len() >= 4
                 && inner.len() <= MAX_FRAME + 128
                 && (inner[..4] == frame::MAGIC || inner[..4] == crypto::RELAY_MAGIC)
             {
-                let _ = self.events.try_send(NetworkEvent::Packet {
+                self.enqueue_datagram(NetworkEvent::Packet {
                     bytes: Bytes::copy_from_slice(inner),
-                    route: Route::Udp(source),
+                    route: Route::received_udp(source, destination_ip),
                 });
             }
             return;
         }
-        if let Some(endpoint) = take_stun_response(&self.stun, packet, source) {
-            let _ = self.events.try_send(NetworkEvent::Stun {
+        if dispatch_stun_response(&self.stun, packet, source, |endpoint| {
+            self.enqueue_datagram(NetworkEvent::Stun {
                 server: source,
                 endpoint,
                 received: std::time::Instant::now(),
-            });
-        } else if packet.len() >= 4
+            })
+        }) {
+            return;
+        }
+        if packet.len() >= 4
             && packet.len() <= MAX_FRAME + 128
             && (packet[..4] == frame::MAGIC || packet[..4] == crypto::RELAY_MAGIC)
         {
-            let _ = self.events.try_send(NetworkEvent::Packet {
+            self.enqueue_datagram(NetworkEvent::Packet {
                 bytes: Bytes::copy_from_slice(packet),
-                route: Route::Udp(source),
+                route: Route::received_udp(source, destination_ip),
             });
         }
     }
 }
 impl AsyncUdpSocket for SharedUdp {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        Box::pin(WriteReady {
+            wait: ReusableBoxFuture::new(self.clone().wait_writable()),
+            udp: self,
+        })
     }
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        self.inner.try_send(transmit)
+        self.socket.try_io(Interest::WRITABLE, || {
+            self.state.send((&self.socket).into(), transmit)
+        })
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.address)
     }
     fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
+        self.state.max_gso_segments()
     }
     // GRO is expanded into individual datagrams here, before QUIC sees it.
     fn max_receive_segments(&self) -> usize {
         1
     }
     fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        self.state.may_fragment()
     }
     fn poll_recv(
         &self,
@@ -278,11 +370,15 @@ impl AsyncUdpSocket for SharedUdp {
             }
             let mut received = [RecvMeta::default()];
             let mut buffer = [IoSliceMut::new(&mut state.scratch)];
-            match self.inner.poll_recv(cx, &mut buffer, &mut received) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(0)) => return Poll::Pending,
-                Poll::Ready(Ok(_)) => {}
+            ready!(self.socket.poll_recv_ready(cx))?;
+            match self.socket.try_io(Interest::READABLE, || {
+                self.state
+                    .recv((&self.socket).into(), &mut buffer, &mut received)
+            }) {
+                Ok(_) => {}
+                // As in Quinn's Tokio adapter, a datagram error (e.g. ICMP or an
+                // interface rebinding) never shuts down the shared endpoint.
+                Err(_) => continue,
             }
             let incoming = received[0];
             let stride = incoming.stride.max(1);
@@ -301,7 +397,7 @@ impl AsyncUdpSocket for SharedUdp {
                         state.quic.push_back(Pending { bytes, meta: m });
                     }
                 } else {
-                    self.route_plain(packet, incoming.addr);
+                    self.route_plain(packet, incoming.addr, incoming.dst_ip);
                 }
             }
         }
@@ -314,6 +410,137 @@ impl AsyncUdpSocket for SharedUdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn congested_receiver_retries_the_same_stun_transaction() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let pending: StunTransactions = Default::default();
+        let udp = SharedUdp::new(
+            crate::transport::dual_stack_socket().unwrap(),
+            tx.clone(),
+            pending.clone(),
+        )
+        .unwrap();
+        let observer = SocketAddr::from(([127, 0, 0, 1], 3478));
+        let mapped = SocketAddr::from(([127, 0, 0, 1], 42424));
+        let (id, _) = stun::binding_request();
+        pending.lock().unwrap().insert(id, observer);
+        let response = stun::binding_response(&id, mapped);
+        tx.try_send(NetworkEvent::Diagnostic {
+            kind: "other".into(),
+            detail: serde_json::Value::Null,
+        })
+        .unwrap();
+        udp.route_plain(&response, observer, None);
+        assert_eq!(pending.lock().unwrap().get(&id), Some(&observer));
+        rx.recv().await.unwrap();
+        udp.route_plain(&response, observer, None);
+        assert!(
+            matches!(rx.recv().await, Some(NetworkEvent::Stun {endpoint,server,..}) if endpoint == mapped && server == observer)
+        );
+        assert!(pending.lock().unwrap().is_empty());
+        assert_eq!(udp.io_counters()["receive_queue_drops"], 1);
+    }
+
+    #[tokio::test]
+    async fn shared_socket_reports_kernel_send_rejection() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let udp = SharedUdp::new(
+            crate::transport::dual_stack_socket().unwrap(),
+            tx,
+            Default::default(),
+        )
+        .unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = receiver.local_addr().unwrap();
+        // Exceeds the IPv4 UDP payload limit, independently of route or MTU.
+        assert!(udp.send_to(&vec![0; 65536], remote).await.is_err());
+        let Some(NetworkEvent::Diagnostic { kind, detail }) = rx.recv().await else {
+            panic!("missing kernel error")
+        };
+        assert_eq!(kind, "udp_send_error");
+        assert_eq!(detail["destination"], remote.to_string());
+        assert_eq!(detail["total"], 1);
+        udp.send_to(b"valid", remote).await.unwrap();
+        let mut buf = [0; 16];
+        let (n, source) = receiver.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"valid");
+        assert_eq!(source.port(), udp.local_addr().unwrap().port());
+    }
+
+    #[tokio::test]
+    async fn shared_socket_stun_handshake_and_data_keep_the_local_destination() {
+        use crypto::{Identity, NetworkKey, PendingHandshake};
+        let (tx, mut rx) = mpsc::channel(8);
+        let pending: StunTransactions = Default::default();
+        let udp = SharedUdp::new(
+            crate::transport::dual_stack_socket().unwrap(),
+            tx,
+            pending.clone(),
+        )
+        .unwrap();
+        let (_quic, _) = crate::transport::make_shared_quic_endpoint(udp.clone()).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = peer.local_addr().unwrap();
+        // Windows permits binding unassigned 127/8 aliases but rejects their
+        // use as IP_PKTINFO sources. Its assigned loopback address is 127.0.0.1.
+        let dst_ip = if cfg!(windows) {
+            [127, 0, 0, 1]
+        } else {
+            [127, 0, 0, 2]
+        };
+        let dest = SocketAddr::from((dst_ip, udp.local_addr().unwrap().port()));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut buf = [0; 2048];
+            let (id, request) = stun::binding_request();
+            pending.lock().unwrap().insert(id, remote);
+            udp.send_to(&request, remote).await.unwrap();
+            let (n, observed) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(stun::parse_binding_request(&buf[..n]), Some(id));
+            assert_eq!(observed.port(), dest.port());
+            peer.send_to(&stun::binding_response(&id, observed), observed).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(NetworkEvent::Stun {server,endpoint,..}) if server == remote && endpoint == observed));
+
+            let a = Identity::generate();
+            let b = Identity::generate();
+            let key = NetworkKey::from_bytes([7;32]);
+            let (handshake, hello) = PendingHandshake::initiate(&a, &b.public, &key).unwrap();
+            peer.send_to(&hello, dest).await.unwrap();
+            let Some(NetworkEvent::Packet { bytes, route }) = rx.recv().await else { panic!("missing handshake") };
+            assert_eq!(route.key(), Route::Udp(remote).key());
+            let (address, local) = route.main_udp().unwrap();
+            assert_eq!((address, local), (remote, Some(dest.ip())));
+            let (mut responder, reply) = crypto::respond(&b, &a.public, &key, &bytes).unwrap();
+            udp.send_to_from(&reply, address, local).await.unwrap();
+            let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(from, dest);
+            let mut initiator = handshake.finish(&buf[..n]).unwrap();
+            let encrypted = initiator.encrypt(b"from peer").unwrap();
+            peer.send_to(&stun::wrap_indication(&encrypted), dest).await.unwrap();
+            let Some(NetworkEvent::Packet { bytes, route }) = rx.recv().await else { panic!("missing encrypted data") };
+            assert_eq!(responder.decrypt(&bytes).unwrap(), b"from peer");
+            assert_eq!(route.main_udp(), Some((remote, Some(dest.ip()))));
+            let encrypted = responder.encrypt(b"from shared socket").unwrap();
+            udp.send_to_from(&encrypted, address, local).await.unwrap();
+            let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(from, dest);
+            assert_eq!(initiator.decrypt(&buf[..n]).unwrap(), b"from shared socket");
+
+            if udp.local_addr().unwrap().is_ipv6() {
+                let peer6 = UdpSocket::bind("[::1]:0").await.unwrap();
+                let dest6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), dest.port());
+                peer6.send_to(&initiator.encrypt(b"ipv6").unwrap(), dest6).await.unwrap();
+                let Some(NetworkEvent::Packet { bytes, route }) = rx.recv().await else { panic!("missing IPv6 data") };
+                assert_eq!(responder.decrypt(&bytes).unwrap(), b"ipv6");
+                let (remote6, source6) = route.main_udp().unwrap();
+                assert_eq!((remote6, source6), (peer6.local_addr().unwrap(), Some(dest6.ip())));
+                udp.send_to_from(&responder.encrypt(b"reply6").unwrap(), remote6, source6).await.unwrap();
+                let (n, from) = peer6.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, dest6);
+                assert_eq!(initiator.decrypt(&buf[..n]).unwrap(), b"reply6");
+            }
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn equal_udp_ports_on_two_interfaces_have_distinct_path_keys() {

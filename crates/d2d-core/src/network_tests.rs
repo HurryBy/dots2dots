@@ -2402,3 +2402,161 @@ async fn stalled_round_trip(replace_fixed: bool) {
     }
     relay.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn advertised_auxiliary_listener_opens_a_paired_udp_path_after_a_failed_warmup() {
+    use crate::{
+        nat_fixture::{Dependency, Gateway},
+        node::ConeFixture,
+    };
+    use d2d_protocol::path::PathKind;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut c = config(format!("ws://{}/connect", relay.http));
+    c.transport = Some("relay_tcp".into());
+    let mut fixed = start_node(c.clone()).unwrap();
+    let mut mobile = start_node(c).unwrap();
+    let fixed_id = NodeId::parse(
+        &fixed
+            .wait_online(Duration::from_secs(20))
+            .await
+            .unwrap()
+            .node_id,
+    )
+    .unwrap();
+    let mobile_id = NodeId::parse(
+        &mobile
+            .wait_online(Duration::from_secs(20))
+            .await
+            .unwrap()
+            .node_id,
+    )
+    .unwrap();
+    wait_peer(
+        &fixed,
+        mobile_id,
+        Some("relay_tcp"),
+        Duration::from_secs(12),
+    )
+    .await
+    .unwrap();
+    for node in [&fixed, &mobile] {
+        node.block_kind_for_test(PathKind::Quic, true).await;
+        node.block_kind_for_test(PathKind::Tcp, true).await;
+    }
+    let main = fixed.udp_address_for_test().await;
+    fixed
+        .candidate_for_test("127.0.0.1:9".parse().unwrap())
+        .await
+        .unwrap();
+    mobile
+        .candidate_for_test("127.0.0.3:19001".parse().unwrap())
+        .await
+        .unwrap();
+    let gateway = Gateway::configured(
+        (3..=6).map(|n| Ipv4Addr::new(127, 0, 0, n)).collect(),
+        Dependency::AddressPort,
+        Dependency::AddressPort,
+    );
+    mobile.punch_fixture(gateway.clone(), false).await;
+    mobile.block_direct_for_test(true).await.unwrap();
+    for node in [&fixed, &mobile] {
+        node.force_path_for_test(None).await.unwrap();
+    }
+    fixed
+        .simulate_cone_punch_for_test(58444, ConeFixture::RetainedListenerOnly)
+        .await;
+    mobile.punch_fixture(gateway, true).await;
+    let failed = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let log = mobile.log.lock().unwrap().export();
+            if let Some(event) = log["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["kind"] == "udp_pair_probe_tx" && e["detail"]["sent"] == false)
+            {
+                break event["detail"]["transaction"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("missing rejected socket write");
+    mobile.block_direct_for_test(false).await.unwrap();
+    let elected = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let a = fixed.status.borrow().clone();
+            let b = mobile.status.borrow().clone();
+            if let (Some(a), Some(b)) = (a.peers.first(), b.peers.first())
+                && a.transport.as_deref() == Some("udp")
+                && b.transport == a.transport
+                && a.selection_revision > 0
+                && a.selection_revision == b.selection_revision
+                && let Some(endpoint) = b
+                    .endpoint
+                    .as_ref()
+                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                && endpoint != main
+                && a.paths
+                    .iter()
+                    .any(|p| p.active && p.local_port == endpoint.port())
+            {
+                break endpoint;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    if elected.is_err() {
+        for n in [&fixed, &mobile] {
+            let log = n.log.lock().unwrap().export();
+            for e in log["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"].as_str().unwrap().starts_with("udp_pair"))
+            {
+                eprintln!("{e}");
+            }
+        }
+    }
+    let endpoint =
+        elected.expect("the advertised secondary listener did not carry the direct election");
+    for (src, dst, id, body) in [
+        (&fixed, &mobile, mobile_id, b"fixed-to-mobile".as_slice()),
+        (&mobile, &fixed, fixed_id, b"mobile-to-fixed"),
+    ] {
+        src.send_application(id, body.to_vec()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), dst.inbox.lock().await.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            body
+        );
+    }
+    let m = mobile.log.lock().unwrap().export();
+    let events = m["events"].as_array().unwrap();
+    assert!(!events.iter().any(|e| e["kind"] == "udp_pair_control_tx"
+        && e["detail"]["phase"] == "Ready"
+        && e["detail"]["transaction"] == failed));
+    assert!(events.iter().any(|e| e["kind"] == "udp_pair_probe_tx"
+        && e["detail"]["remote"] == endpoint.to_string()
+        && e["detail"]["sent"] == true));
+    let f = fixed.log.lock().unwrap().export();
+    assert!(
+        f["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "udp_pair_pong"
+                && e["detail"]["matched"] == true
+                && e["detail"]["local_port"] == endpoint.port())
+    );
+    fixed.stop().await;
+    mobile.stop().await;
+    relay.stop().await;
+}

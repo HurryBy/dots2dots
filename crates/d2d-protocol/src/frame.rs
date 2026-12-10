@@ -18,6 +18,38 @@ pub const PONG: u8 = 3;
 pub const APP_DATA: u8 = 4;
 pub const ETHERNET_FRAME: u8 = 14;
 
+/// The authenticated probe body is exactly one tag followed by a 64-bit nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    Ping(u64),
+    Pong(u64),
+}
+
+impl Probe {
+    pub fn encode(self) -> [u8; 9] {
+        let (tag, nonce) = match self {
+            Self::Ping(n) => (PING, n),
+            Self::Pong(n) => (PONG, n),
+        };
+        let mut out = [0; 9];
+        out[0] = tag;
+        out[1..].copy_from_slice(&nonce.to_be_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let [tag, nonce @ ..] = bytes else {
+            bail!("empty probe")
+        };
+        let n = u64::from_be_bytes(nonce.try_into()?);
+        match *tag {
+            PING => Ok(Self::Ping(n)),
+            PONG => Ok(Self::Pong(n)),
+            _ => bail!("invalid probe type"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpPacketInfo {
     V4 { src: Ipv4Addr, dst: Ipv4Addr },

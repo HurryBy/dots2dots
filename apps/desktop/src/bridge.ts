@@ -5,7 +5,7 @@ import type { ConnectConfig, Snapshot, NatReport } from './types'
 import { initialSnapshot } from './types'
 
 export const nativeAvailable = isTauri()
-export async function version(): Promise<string> { return nativeAvailable ? getVersion() : '0.2.3' }
+export async function version(): Promise<string> { return nativeAvailable ? getVersion() : '0.2.4' }
 export async function defaultNodeName(): Promise<string> { return nativeAvailable ? invoke('default_node_name') : '我的设备' }
 export async function detectNat(): Promise<NatReport> {
   return nativeAvailable ? invoke('detect_nat') : { kind: 'unknown', label: '应用内自动检测', detail: '浏览器预览无法检测本机 UDP NAT。', mapping: 'unknown', filtering: 'unknown', samples: 0 }

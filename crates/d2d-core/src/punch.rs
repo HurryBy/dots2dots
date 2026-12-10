@@ -8,7 +8,7 @@
 //!            (interleaving +k and -k strides so symmetric counters cross rapidly).
 //! - Stage 3: CGNAT PBA port-block sweep + multi-blade CGNAT IP interleaving +
 //!            low-TTL (`TTL=3..5`) local-conntrack warm-up probes.
-//! - Stage 4: Birthday-Paradox auxiliary socket expansion (up to 192 local sockets)
+//! - Stage 4: Birthday-Paradox auxiliary socket expansion (up to 256 local sockets)
 //!            paired with a 4-round Cycle-Walking Feistel bijection over all 64,512
 //!            ephemeral ports (`1024..=65535`) for zero-duplicate 100% coverage.
 use crate::{
@@ -77,6 +77,10 @@ pub struct Plan {
     pub alternate_sniper_endpoint: Option<SocketAddr>,
     #[serde(default)]
     pub sync_v2: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paired_checks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easy_sequence: Option<SequenceEvidence>,
     /// Present when this peer supports re-measuring an unsuccessful rendezvous.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal_round: Option<u32>,
@@ -91,6 +95,25 @@ pub enum SyncAction {
     StageStart,
     TargetReady,
     Stage4Start,
+}
+
+/// Four ordered observations on one local socket and one external IPv4. Only
+/// the following single port is inferred; the observations are never listeners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceEvidence {
+    pub ip: Ipv4Addr,
+    pub ports: [u16; 4],
+}
+
+impl SequenceEvidence {
+    pub fn next(self) -> Option<(i16, SocketAddr)> {
+        let step = i32::from(self.ports[1]) - i32::from(self.ports[0]);
+        if !(1..=128).contains(&step.abs()) || self.ports.iter().any(|p| *p < EPHEMERAL_BASE)
+            || self.ports.windows(2).any(|w| i32::from(w[1]) - i32::from(w[0]) != step)
+        { return None; }
+        let next = u16::try_from(i32::from(self.ports[3]) + step).ok()?;
+        (next >= EPHEMERAL_BASE).then(|| (step as i16, SocketAddr::from((self.ip, next))))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -114,8 +137,19 @@ impl Plan {
         }
     }
 
+    pub fn renewal_target_for_socket(&self, index: usize) -> Option<SocketAddr> {
+        match self.renewal_candidates.first() {
+            Some(extra) if index % 2 == 0 => Some(*extra),
+            Some(_) => self.target_for_socket(index / 2),
+            None => self.target_for_socket(index),
+        }
+    }
+
     pub fn valid(&self, advertised: &[SocketAddr], allow_loopback: bool) -> bool {
         !self.candidates.is_empty()
+            && self.easy_sequence.is_none_or(|proof| self.paired_checks && self.sync_v2 && self.sniper_endpoint.is_none()
+                && proof.next().is_some_and(|(_, ep)| (discovery::public_ip(ep.ip()) || (allow_loopback && ep.ip().is_loopback()))
+                    && advertised.iter().any(|a| a.ip() == ep.ip())))
             && self.candidates.len() <= 64
             && self.renewal_candidates.len() <= crate::punch_renewal::TARGET_SOCKETS
             && (self.sniper_endpoint.is_none() || self.renewal_candidates.len() <= 1)
@@ -394,8 +428,12 @@ pub fn start(
             .and_then(|(_, _, obs, _, _, _)| obs.first().copied());
         let mut sockets = Vec::new();
         let mut per_socket_obs: Vec<Vec<SocketAddr>> = Vec::with_capacity(items.len());
+        let mut bound_candidates = Vec::new();
         let mut permits = Vec::new();
-        for (_, socket, observed, _, _, permit) in items {
+        for (_, socket, observed, _, answers, permit) in items {
+            if answers > 0 && let Ok(local) = socket.local_addr() {
+                bound_candidates.extend(observed.iter().map(|&mapped| (local, mapped)));
+            }
             sockets.push(socket);
             permits.push(permit);
             per_socket_obs.push(observed);
@@ -418,6 +456,7 @@ pub fn start(
                 generation,
                 sockets,
                 candidates,
+                bound_candidates,
                 sniper_endpoint,
                 stun_verified,
                 permits,
@@ -553,7 +592,7 @@ pub fn sample_post_warmup_blades(
 /// opens its 48 pre-bracket + 208 post-bracket pinholes toward `sniper_endpoint`) AHEAD of stale
 /// `candidates` (`STUN_before` sampled seconds earlier during initial STUN discovery). On high-drift
 /// 4-blade carrier CGNATs (`50..200` ports/sec global blade drift, `+300..+1300` drift over 6s),
-/// 100% of live target pinholes cluster in `[STUN_after - 64 ..= STUN_after + 192]`.
+/// this samples the region around the observation; destination-dependent NATs can allocate elsewhere.
 /// All phases interleave round-robin across CGNAT blade IPs so every ECMP blade is swept evenly.
 pub fn sniper_priority_targets(
     candidates: &[SocketAddr],
@@ -824,9 +863,10 @@ pub(crate) fn read_udp(
                     };
                     let address = canonical(address);
                     let packet = &buffer[..n];
-                    if let Some(endpoint) = pending.as_ref().and_then(|p| crate::shared_udp::take_stun_response(p, packet, address)) {
-                        let _ = events.try_send(NetworkEvent::InterfaceStun { socket: socket.clone(), server: address, endpoint });
-                    } else if let Some(inner) = stun::unwrap_indication(packet) {
+                    if pending.as_ref().is_some_and(|p| crate::shared_udp::dispatch_stun_response(p, packet, address, |endpoint| {
+                        events.try_send(NetworkEvent::InterfaceStun { socket: socket.clone(), server: address, endpoint }).is_ok()
+                    })) { continue; }
+                    if let Some(inner) = stun::unwrap_indication(packet) {
                         if inner.len() <= d2d_protocol::MAX_FRAME && inner.len() >= 4 && inner[..4] == frame::MAGIC {
                             let _ = events.try_send(NetworkEvent::Packet {
                                 bytes: Bytes::copy_from_slice(inner),
@@ -1142,6 +1182,13 @@ mod tests {
         assert!(!legacy.sync_v2);
         assert!(legacy.valid(&allowed, false));
         assert!(legacy.renewal_round.is_none() && legacy.renewal_candidates.is_empty());
+        assert!(legacy.easy_sequence.is_none());
+        assert!(!serde_json::to_value(&legacy).unwrap().as_object().unwrap().contains_key("easy_sequence"));
+        let evidence = SequenceEvidence { ip: "203.0.113.5".parse().unwrap(), ports: [40000,40001,40002,40003] };
+        let mut seq = Plan { sync_v2: true, paired_checks: true, easy_sequence: Some(evidence), ..legacy.clone() };
+        assert!(seq.valid(&allowed, false));
+        seq.easy_sequence.as_mut().unwrap().ip = "203.0.113.9".parse().unwrap();
+        assert!(!seq.valid(&allowed, false));
         let mut renewal = Plan { renewal_round: Some(1), renewal_candidates: allowed.clone(), ..legacy };
         assert!(renewal.valid(&allowed, false));
         renewal.renewal_candidates[0] = "203.0.113.6:40001".parse().unwrap();
@@ -1153,6 +1200,8 @@ mod tests {
                 sniper_endpoint: Some(allowed[0]),
                 alternate_sniper_endpoint: None,
                 sync_v2: true,
+                paired_checks: true,
+                easy_sequence: None,
                 renewal_round: None,
                 renewal_candidates: Vec::new(),
             }
@@ -1165,6 +1214,8 @@ mod tests {
                 sniper_endpoint: Some("203.0.113.5:40001".parse().unwrap()),
                 alternate_sniper_endpoint: None,
                 sync_v2: true,
+                paired_checks: true,
+                easy_sequence: None,
                 renewal_round: None,
                 renewal_candidates: Vec::new(),
             }
@@ -1177,6 +1228,8 @@ mod tests {
                 sniper_endpoint: None,
                 alternate_sniper_endpoint: None,
                 sync_v2: true,
+                paired_checks: true,
+                easy_sequence: None,
                 renewal_round: None,
                 renewal_candidates: Vec::new(),
             }
@@ -1216,6 +1269,8 @@ mod tests {
             sniper_endpoint: None,
             alternate_sniper_endpoint: None,
             sync_v2: true,
+            paired_checks: true,
+            easy_sequence: None,
             renewal_round: None,
             renewal_candidates: Vec::new(),
         };
@@ -1238,6 +1293,8 @@ mod tests {
             sniper_endpoint: Some(primary),
             alternate_sniper_endpoint: Some(alternate),
             sync_v2: true,
+            paired_checks: true,
+            easy_sequence: None,
             renewal_round: None,
             renewal_candidates: Vec::new(),
         };
