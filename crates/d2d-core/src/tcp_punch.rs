@@ -2,6 +2,8 @@
 //! public endpoint discovery on the active listener port, coordinated RFC 793
 //! TCP Simultaneous Open with parity-flipped cross-diagonal scan & hop-safe Low-TTL
 //! SYN conntrack warm-up, and Asymmetric Cone-Opener + Symmetric-Dialer TCP socket arrays.
+pub(crate) mod held;
+pub(crate) const ROUND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(14);
 use crate::{
     discovery::{TCP_STUN_SERVERS, public_ip},
     net_env,
@@ -308,9 +310,12 @@ pub struct TcpPunchParams {
     pub reverse_listener: Option<SocketAddr>,
     pub targets: Vec<SocketAddr>,
     pub suppressed_targets: HashSet<SocketAddr>,
+    pub held: held::Round,
     pub initial_delay: Duration,
     pub use_low_ttl: bool,
     pub double_nat: bool,
+    pub observed_ttl: u8,
+    pub turbo_mode: bool,
     pub direct_established: CancellationToken,
 }
 
@@ -746,6 +751,7 @@ pub fn spawn_tcp_punch(
     events: mpsc::Sender<NetworkEvent>,
     cancel: CancellationToken,
 ) {
+    let start_held = params.held.start_guard();
     if params.tcp_port == 0
         || (params.targets.is_empty()
             && params.peer_stable.is_none()
@@ -803,7 +809,8 @@ pub fn spawn_tcp_punch(
             IpAddr::V4(params.local_v4.unwrap_or(Ipv4Addr::UNSPECIFIED)),
             params.tcp_port,
         );
-        let hop_ttl: u32 = if params.double_nat { 4 } else { 3 };
+        let hop_ttl: u32 =
+            crate::punch_engine::safe_warmup_ttl(params.observed_ttl, params.double_nat);
         let warmup_cap = match params.role {
             TcpPunchRole::ConeOpener => 24usize,
             TcpPunchRole::Simultaneous => 16usize,
@@ -832,6 +839,7 @@ pub fn spawn_tcp_punch(
                 .iter()
                 .filter(|a| a.is_ipv4() && public_ip(a.ip()))
                 .take(warmup_cap)
+                .filter(|a| !params.held.skips_warmup(a))
             {
                 warmups.spawn(async move {
                     if let Ok(sock) = reusable_tcp_socket(bind_v4, Some(hop_ttl)) {
@@ -852,6 +860,7 @@ pub fn spawn_tcp_punch(
                     }
                 }
             }
+            warmups.shutdown().await;
         }
 
         if tokio::time::Instant::now() < fire_at {
@@ -862,19 +871,29 @@ pub fn spawn_tcp_punch(
             }
         }
 
+        // Release the first full-TTL connect after the low-TTL socket is gone.
+        // Dropping the guard on an early return also releases the held attempts.
+        drop(start_held);
         let mut connect_set = tokio::task::JoinSet::new();
 
-        // Step 2A: Asymmetric Symmetric-Dialer ephemeral source-port array (24 fresh sockets).
+        // Step 2A: Asymmetric Symmetric-Dialer ephemeral source-port array (64 sockets normal, 96 turbo).
         // Delayed +25ms past `fire_at` so `ConeOpener`'s Wave 0 pinholes are guaranteed open first.
         if params.role == TcpPunchRole::SymmetricDialer {
             if let Some(stable_target) =
                 params.peer_stable.or_else(|| params.targets.first().copied())
             {
                 let local_v4 = params.local_v4;
-                for idx in u64::from(params.reverse_listener.is_some())..24 {
-                    let sub_wave = idx / 12;
+                let dialer_sockets: u64 = if cfg!(test) {
+                    24
+                } else if params.turbo_mode {
+                    96
+                } else {
+                    64
+                };
+                for idx in u64::from(params.reverse_listener.is_some())..dialer_sockets {
+                    let sub_wave = idx / 16;
                     let jitter_ms = rand::thread_rng().gen_range(0..20u64);
-                    let delay = Duration::from_millis(25 + sub_wave * 120 + jitter_ms);
+                    let delay = Duration::from_millis(25 + sub_wave * 110 + jitter_ms);
                     let child = wave_cancel.clone();
                     connect_set.spawn(async move {
                         tokio::select! {
@@ -915,20 +934,8 @@ pub fn spawn_tcp_punch(
             for target in
                 listener_wave_targets(&params.targets, per_wave, waves, params.round, wave)
             {
-                let local_bind = if target.is_ipv6() {
-                    SocketAddr::new(
-                        IpAddr::V6(if target.ip().is_loopback() {
-                            Ipv6Addr::LOCALHOST
-                        } else {
-                            params.local_v6.unwrap_or(Ipv6Addr::UNSPECIFIED)
-                        }),
-                        params.tcp_port,
-                    )
-                } else if target.ip().is_loopback() {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), params.tcp_port)
-                } else {
-                    bind_v4
-                };
+                let local_bind = held::listener_bind(target, params.tcp_port, params.local_v4, params.local_v6);
+                let held = params.held.reservation(&target);
                 // Tight 0..12ms jitter on Wave 0 maximizes air-crossing probability at `fire_at`.
                 let jitter_cap = if wave == 0 { 12u64 } else { 24u64 };
                 let jitter_ms = rand::thread_rng().gen_range(0..jitter_cap);
@@ -940,6 +947,7 @@ pub fn spawn_tcp_punch(
                         _ = child.cancelled() => return None,
                         _ = tokio::time::sleep(delay) => {},
                     }
+                    if held.is_some_and(|active| !active.is_cancelled()) { return None; }
                     let sock = reusable_tcp_socket(local_bind, None).ok()?;
                     dialed.lock().unwrap().insert(target);
                     match tokio::time::timeout(Duration::from_millis(1800), sock.connect(target))
@@ -1087,9 +1095,12 @@ pub fn spawn_simultaneous_open(
             reverse_listener: None,
             targets,
             suppressed_targets: HashSet::new(),
+            held: Default::default(),
             initial_delay,
             use_low_ttl,
             double_nat: false,
+            observed_ttl: 0,
+            turbo_mode: false,
             direct_established: CancellationToken::new(),
         },
         events,
@@ -1196,9 +1207,12 @@ mod tests {
                 reverse_listener: Some(advertised),
                 targets: vec![fallback.local_addr().unwrap()],
                 suppressed_targets: HashSet::new(),
+                held: Default::default(),
                 initial_delay: Duration::from_millis(1000),
                 use_low_ttl: false,
                 double_nat: false,
+                observed_ttl: 0,
+                turbo_mode: false,
                 direct_established: cancel.child_token(),
             },
             events,
@@ -1314,9 +1328,12 @@ mod tests {
                 reverse_listener: None,
                 targets,
                 suppressed_targets: HashSet::new(),
+                held: Default::default(),
                 initial_delay: Duration::ZERO,
                 use_low_ttl: false,
                 double_nat: false,
+                observed_ttl: 0,
+                turbo_mode: false,
                 direct_established: cancel.child_token(),
             },
             events,
@@ -1467,9 +1484,12 @@ mod tests {
                 reverse_listener: None,
                 targets: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sym_port)],
                 suppressed_targets: HashSet::new(),
+                held: Default::default(),
                 initial_delay: Duration::from_millis(5),
                 use_low_ttl: false,
                 double_nat: false,
+                observed_ttl: 0,
+                turbo_mode: false,
                 direct_established: CancellationToken::new(),
             },
             tx_cone,
@@ -1487,9 +1507,12 @@ mod tests {
                 reverse_listener: None,
                 targets: vec![cone_ep],
                 suppressed_targets: HashSet::new(),
+                held: Default::default(),
                 initial_delay: Duration::from_millis(5),
                 use_low_ttl: false,
                 double_nat: false,
+                observed_ttl: 0,
+                turbo_mode: false,
                 direct_established: CancellationToken::new(),
             },
             tx_sym,
@@ -1559,9 +1582,12 @@ mod tests {
                 reverse_listener: None,
                 targets: vec![fake_proxy_addr, addr_b],
                 suppressed_targets: HashSet::new(),
+                held: Default::default(),
                 initial_delay: Duration::from_millis(15),
                 use_low_ttl: false,
                 double_nat: false,
+                observed_ttl: 0,
+                turbo_mode: false,
                 direct_established: established_a.clone(),
             },
             tx_a,
@@ -1579,9 +1605,12 @@ mod tests {
                 reverse_listener: None,
                 targets: vec![addr_a],
                 suppressed_targets: HashSet::new(),
+                held: Default::default(),
                 initial_delay: Duration::from_millis(15),
                 use_low_ttl: false,
                 double_nat: false,
+                observed_ttl: 0,
+                turbo_mode: false,
                 direct_established: established_b.clone(),
             },
             tx_b,

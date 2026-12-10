@@ -145,6 +145,17 @@ async fn disconnect_network(
     Ok(())
 }
 #[tauri::command]
+async fn set_turbo_mode(
+    state: State<'_, ConnectionState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let slot = state.node.lock().await;
+    if let Some(node) = slot.as_ref() {
+        node.set_turbo_mode(enabled).await;
+    }
+    Ok(())
+}
+#[tauri::command]
 async fn get_status(state: State<'_, ConnectionState>) -> Result<NodeSnapshot, String> {
     Ok(state
         .node
@@ -304,6 +315,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             connect_network,
             disconnect_network,
+            set_turbo_mode,
             get_status,
             export_debug,
             default_node_name,

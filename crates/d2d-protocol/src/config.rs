@@ -20,6 +20,15 @@ pub enum TunnelMode {
     Tap,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomAction {
+    #[default]
+    Auto,
+    Create,
+    Join,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct IpConfig {
@@ -175,6 +184,8 @@ pub struct NodeConfig {
     pub network: String,
     pub password: String,
     pub node_name: String,
+    #[serde(default)]
+    pub room_action: RoomAction,
     pub ip: IpConfig,
     pub no_tun: bool,
     #[serde(default)]
@@ -202,6 +213,7 @@ impl Default for NodeConfig {
             network: String::new(),
             password: String::new(),
             node_name: "我的设备".into(),
+            room_action: RoomAction::Auto,
             ip: IpConfig::default(),
             no_tun: false,
             dev_mode: TunnelMode::Tun,

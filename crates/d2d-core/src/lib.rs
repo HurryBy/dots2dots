@@ -1,4 +1,5 @@
 pub mod benchmark;
+pub mod clock_sync;
 pub mod device;
 mod diagnostics;
 mod discovery;
@@ -10,6 +11,7 @@ mod net_env;
 pub mod node;
 mod port_mapping;
 mod punch;
+pub mod punch_engine;
 mod punch_renewal;
 pub mod relay;
 mod room_auth;

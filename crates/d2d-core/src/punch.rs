@@ -127,6 +127,16 @@ pub struct SyncMessage {
     pub post_candidates: Vec<SocketAddr>,
 }
 impl Plan {
+    /// Dedicated single-WAN targeting for D2D/2 Phase 2A (WAN1) and Phase 2B (WAN2),
+    /// ensuring 100% of SymmetricTarget sockets focus on one WAN at a time without 50/50 dilution.
+    pub fn target_for_wan(&self, wan_index: u8) -> Option<SocketAddr> {
+        match wan_index {
+            0 => self.sniper_endpoint,
+            1 => self.alternate_sniper_endpoint.or(self.sniper_endpoint),
+            _ => self.sniper_endpoint,
+        }
+    }
+
     /// Each socket keeps the same destination on warmup and refresh. This preserves
     /// destination-dependent mappings on a mobile peer facing a dual-WAN host.
     pub fn target_for_socket(&self, index: usize) -> Option<SocketAddr> {
@@ -994,7 +1004,15 @@ pub fn targets_with_profile(
     }
 
     // Tight anti-parallel cross-diagonal window (±32) around observed endpoints.
-    for distance in 1..=32i32 {
+    // Reserve 25% of `max_targets` for Stage 3 PBA blocks when `pba_blocks` is non-empty
+    // so ±32 guesses can never starve CGNAT PBA block interiors.
+    let pba_reserve = if profile.is_some_and(|p| !p.pba_blocks.is_empty()) {
+        (max_targets / 4).max(32).min(max_targets / 2)
+    } else {
+        0
+    };
+    let tight_limit = max_targets.saturating_sub(pba_reserve);
+    'tight_window: for distance in 1..=32i32 {
         for base in observed.iter().rev() {
             for sign in [1, -1] {
                 let port = i32::from(base.port()) + sign * distance;
@@ -1002,10 +1020,10 @@ pub fn targets_with_profile(
                     && push(
                         &mut output,
                         SocketAddr::new(base.ip(), port as u16),
-                        max_targets,
+                        tight_limit,
                     )
                 {
-                    return output;
+                    break 'tight_window;
                 }
             }
         }

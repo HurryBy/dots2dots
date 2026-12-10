@@ -61,6 +61,17 @@ impl Route {
         usable.map_or(Self::Udp(address), |local_ip| Self::UdpFrom { address, local_ip })
     }
 
+    pub(crate) fn remote_addr(&self) -> Option<SocketAddr> {
+        match *self {
+            Self::Udp(a) | Self::UdpFrom { address: a, .. } | Self::PunchedUdp { address: a, .. } => {
+                Some(a)
+            }
+            Self::Tcp { address, .. } => Some(address),
+            Self::Quic(ref c) => Some(canonical(c.remote_address())),
+            _ => None,
+        }
+    }
+
     pub(crate) fn main_udp(&self) -> Option<(SocketAddr, Option<IpAddr>)> {
         match *self {
             Self::Udp(address) => Some((address, None)),
@@ -135,6 +146,12 @@ pub enum NetworkEvent {
     RouteReady {
         peer: d2d_protocol::frame::NodeId,
         route: Route,
+    },
+    HeldTcpFinished {
+        peer: d2d_protocol::frame::NodeId,
+        target: SocketAddr,
+        ticket: u64,
+        result: std::io::Result<TcpStream>,
     },
     RelayQuicReady(quinn::Connection),
     Control(d2d_protocol::control::Control),

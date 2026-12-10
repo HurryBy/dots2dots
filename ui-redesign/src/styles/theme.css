@@ -1,0 +1,94 @@
+:root {
+  --brand: #386df0;
+  --brand-hover: #2d5ee0;
+  --brand-deep: #244ec4;
+  --brand-soft: #edf2ff;
+  --brand-tint: rgba(56, 109, 240, 0.08);
+  --brand-border: rgba(56, 109, 240, 0.24);
+
+  /* Restrained monochromatic blue depth — no purple/cyan rainbow */
+  --grad-brand: linear-gradient(180deg, #4779f5 0%, #386df0 100%);
+  --grad-brand-hover: linear-gradient(180deg, #3f72f2 0%, #2d5ee0 100%);
+
+  --bg-canvas: #f5f7fb;
+  --bg-card: #ffffff;
+  --bg-subtle: #f1f4f9;
+  --bg-input: #f4f6fa;
+  --border-subtle: #e5eaf2;
+  --border-strong: #cdd7e6;
+
+  --ink-primary: #0f172a;
+  --ink-secondary: #475569;
+  --ink-muted: #94a3b8;
+
+  --tone-direct: #0f8a5f;
+  --tone-direct-bg: #ecf9f3;
+  --tone-relay: #b45309;
+  --tone-relay-bg: #fef6e7;
+  --tone-probe: #386df0;
+  --tone-probe-bg: #edf2ff;
+  --tone-danger: #dc2626;
+  --tone-danger-bg: #fef2f2;
+
+  --ease-silky: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-snap: cubic-bezier(0.34, 1.38, 0.64, 1);
+
+  --font-sans: 'Inter', 'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'SFMono-Regular', Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-height: 100vh;
+  font-family: var(--font-sans);
+  color: var(--ink-primary);
+  background: #131720;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input {
+  font-family: inherit;
+  outline: none;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  background: none;
+  color: inherit;
+}
+
+code {
+  font-family: var(--font-mono);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.14);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.26);
+}

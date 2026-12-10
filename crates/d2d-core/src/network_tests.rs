@@ -2009,6 +2009,7 @@ async fn alternate_wan_udp_reaches_peer_when_primary_mapping_is_unreachable() {
 
 async fn campus_main_udp_round_trip(fixture: crate::node::ConeFixture) {
     use crate::nat_fixture::Gateway;
+    use crate::node::ConeFixture;
     use std::net::SocketAddr;
     let relay = spawn_relay(relay_config()).await.unwrap();
     let mut c = config(format!("ws://{}/connect", relay.http));
@@ -2064,6 +2065,11 @@ async fn campus_main_udp_round_trip(fixture: crate::node::ConeFixture) {
     let (sniper_ep, use_main, cone_servers, sym_servers) = cone
         .simulate_cone_punch_for_test(fake_lan_port, fixture)
         .await;
+    if matches!(fixture, ConeFixture::ObservedAuxiliary | ConeFixture::AlternateWanOnly) {
+        let log = cone.log.lock().unwrap().export();
+        assert!(log["events"].as_array().unwrap().iter().any(|e|
+            e["kind"] == "punch_ready" && e["detail"]["sockets"] == crate::punch::SOCKETS_PER_PEER));
+    }
     assert_eq!(
         cone_servers,
         vec![
@@ -2558,5 +2564,355 @@ async fn advertised_auxiliary_listener_opens_a_paired_udp_path_after_a_failed_wa
     );
     fixed.stop().await;
     mobile.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d2d_v2_relay_timesync_converges_and_turbo_mode_toggles() {
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut cfg = config(format!("ws://{}/connect", relay.http));
+    cfg.transport = Some("relay_tcp".into());
+    let mut a = start_node(cfg.clone()).unwrap();
+    let mut b = start_node(cfg).unwrap();
+    let _a_id = NodeId::parse(&a.wait_online(Duration::from_secs(15)).await.unwrap().node_id).unwrap();
+    let _b_id = NodeId::parse(&b.wait_online(Duration::from_secs(15)).await.unwrap().node_id).unwrap();
+
+    // Wait for both nodes to complete at least one D2D/2 Relay TimeSync round-trip.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let a_ok = a.log.lock().unwrap().export()["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "timesync_pong");
+            let b_ok = b.log.lock().unwrap().export()["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "timesync_pong");
+            if a_ok && b_ok {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both nodes should converge on D2D/2 relay timesync");
+
+    assert!(!a.status.borrow().turbo_mode);
+    a.set_turbo_mode(true).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if a.status.borrow().turbo_mode {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("turbo_mode should toggle true in NodeSnapshot");
+
+    a.set_turbo_mode(false).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !a.status.borrow().turbo_mode {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("turbo_mode should toggle false in NodeSnapshot");
+
+    a.stop().await;
+    b.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d2d_v2_log1_high_drift_4_blade_pba_converges() {
+    use crate::nat_fixture::Gateway;
+    use d2d_protocol::path::PathKind;
+
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut cfg = config(format!("ws://{}/connect", relay.http));
+    cfg.transport = Some("relay_tcp".into());
+    let mut desktop = start_node(cfg.clone()).unwrap();
+    let mut phone = start_node(cfg).unwrap();
+    let desktop_id =
+        NodeId::parse(&desktop.wait_online(Duration::from_secs(15)).await.unwrap().node_id)
+            .unwrap();
+    let phone_id =
+        NodeId::parse(&phone.wait_online(Duration::from_secs(15)).await.unwrap().node_id).unwrap();
+    wait_peer(
+        &desktop,
+        phone_id,
+        Some("relay_tcp"),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    for node in [&desktop, &phone] {
+        node.block_kind_for_test(PathKind::Quic, true).await;
+        node.block_kind_for_test(PathKind::Tcp, true).await;
+    }
+
+    // Simulate Log 1: Cone desktop <-> 4-blade CGNAT PBA-64 spillover mobile.
+    let desktop_gw = Gateway::new_port_restricted_cone("127.0.0.2".parse().unwrap()).await;
+    let (phone_gw, _sentinel) = Gateway::new_four_blade_pba64_spillover(
+        (3..=6).map(|n| std::net::Ipv4Addr::new(127, 0, 0, n)).collect(),
+        8,
+        24,
+    )
+    .await;
+    desktop.punch_fixture(desktop_gw.clone(), false).await;
+    phone.punch_fixture(phone_gw.clone(), false).await;
+    desktop
+        .candidate_for_test("127.0.0.2:19001".parse().unwrap())
+        .await
+        .unwrap();
+    phone
+        .candidate_for_test("127.0.0.3:19001".parse().unwrap())
+        .await
+        .unwrap();
+    for node in [&desktop, &phone] {
+        node.force_path_for_test(None).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    desktop.punch_fixture(desktop_gw, true).await;
+    phone.punch_fixture(phone_gw, true).await;
+
+    // Direct UDP must converge and carry bidirectional app traffic.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let a = desktop.status.borrow().clone();
+            let b = phone.status.borrow().clone();
+            if let (Some(ap), Some(bp)) = (a.peers.first(), b.peers.first())
+                && ap.transport.as_deref() == Some("udp")
+                && bp.transport.as_deref() == Some("udp")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Log 1 4-blade PBA-64 spillover topology did not converge to direct UDP");
+
+    for (src, dst, id, body) in [
+        (&desktop, &phone, phone_id, b"d2d-v2-desktop-to-phone".as_slice()),
+        (&phone, &desktop, desktop_id, b"d2d-v2-phone-to-desktop"),
+    ] {
+        src.send_application(id, body.to_vec()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), dst.inbox.lock().await.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            body
+        );
+    }
+
+    desktop.stop().await;
+    phone.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d2d_v2_log2_guardrail_and_post_candidate_retention_converge() {
+    use crate::nat_fixture::Gateway;
+    use d2d_protocol::path::PathKind;
+
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut cfg = config(format!("ws://{}/connect", relay.http));
+    cfg.transport = Some("relay_tcp".into());
+    let mut campus = start_node(cfg.clone()).unwrap();
+    let mut mobile = start_node(cfg).unwrap();
+    let campus_id =
+        NodeId::parse(&campus.wait_online(Duration::from_secs(15)).await.unwrap().node_id).unwrap();
+    let mobile_id =
+        NodeId::parse(&mobile.wait_online(Duration::from_secs(15)).await.unwrap().node_id).unwrap();
+    wait_peer(
+        &campus,
+        mobile_id,
+        Some("relay_tcp"),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    for node in [&campus, &mobile] {
+        node.block_kind_for_test(PathKind::Quic, true).await;
+        node.block_kind_for_test(PathKind::Tcp, true).await;
+    }
+
+    // Enable Turbo Mode on campus node and simulate PBA-64 CGNAT mobile.
+    campus.set_turbo_mode(true).await;
+    let campus_gw = Gateway::new_port_restricted_cone("127.0.0.7".parse().unwrap()).await;
+    let mobile_gw = Gateway::new_pba64_cgnat("127.0.0.8".parse().unwrap()).await;
+    campus.punch_fixture(campus_gw.clone(), false).await;
+    mobile.punch_fixture(mobile_gw.clone(), false).await;
+    campus
+        .candidate_for_test("127.0.0.7:19001".parse().unwrap())
+        .await
+        .unwrap();
+    mobile
+        .candidate_for_test("127.0.0.8:19001".parse().unwrap())
+        .await
+        .unwrap();
+    for node in [&campus, &mobile] {
+        node.force_path_for_test(None).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    campus.punch_fixture(campus_gw, true).await;
+    mobile.punch_fixture(mobile_gw, true).await;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let a = campus.status.borrow().clone();
+            let b = mobile.status.borrow().clone();
+            if let (Some(ap), Some(bp)) = (a.peers.first(), b.peers.first())
+                && ap.transport.as_deref() == Some("udp")
+                && bp.transport.as_deref() == Some("udp")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Log 2 campus-to-PBA64 topology did not converge to direct UDP");
+
+    campus
+        .send_application(mobile_id, b"campus-turbo-ok".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), mobile.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"campus-turbo-ok"
+    );
+
+    mobile
+        .send_application(campus_id, b"mobile-reply-ok".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), campus.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"mobile-reply-ok"
+    );
+
+    campus.stop().await;
+    mobile.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn room_create_join_owner_and_turbo_broadcast_rules() {
+    use d2d_protocol::config::RoomAction;
+
+    async fn wait_status(
+        rx: &tokio::sync::watch::Receiver<d2d_protocol::control::NodeSnapshot>,
+        pred: impl Fn(&d2d_protocol::control::NodeSnapshot) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if pred(&rx.borrow()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for expected node snapshot");
+    }
+
+    let relay = spawn_relay(RelayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        udp_listen: "127.0.0.1:0".parse().unwrap(),
+        quic_listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let url = format!("ws://{}/connect", relay.http);
+    let room = "strict-room-rules";
+
+    let make_cfg = |name: &str, action: RoomAction| {
+        let mut c = config(url.clone());
+        c.network = room.into();
+        c.node_name = name.into();
+        c.room_action = action;
+        c
+    };
+
+    // 1. Joining a non-existent room must be rejected.
+    let early = start_node(make_cfg("guest-early", RoomAction::Join)).unwrap();
+    wait_status(&early.status, |s| s.state == "rejected").await;
+    assert!(
+        early.status.borrow().message.contains("房间不存在"),
+        "expected missing room rejection, got: {}",
+        early.status.borrow().message
+    );
+    early.stop().await;
+
+    // 2. Creating a fresh room succeeds and makes creator the room owner.
+    let owner = start_node(make_cfg("room-owner", RoomAction::Create)).unwrap();
+    wait_status(&owner.status, |s| s.state == "online").await;
+    let owner_id = owner.status.borrow().node_id.clone();
+    assert!(owner.status.borrow().is_room_owner);
+    assert_eq!(
+        owner.status.borrow().room_owner.as_deref(),
+        Some(owner_id.as_str())
+    );
+
+    // 3. Creating an already-existing room must be rejected.
+    let dup = start_node(make_cfg("dup-creator", RoomAction::Create)).unwrap();
+    wait_status(&dup.status, |s| s.state == "rejected").await;
+    assert!(
+        dup.status.borrow().message.contains("房间已存在"),
+        "expected duplicate room rejection, got: {}",
+        dup.status.borrow().message
+    );
+    dup.stop().await;
+
+    // 4. Joining the existing room succeeds as a non-owner member.
+    let member = start_node(make_cfg("room-member", RoomAction::Join)).unwrap();
+    wait_status(&member.status, |s| {
+        s.state == "online" && s.peers.iter().any(|p| p.connected)
+    })
+    .await;
+    assert!(!member.status.borrow().is_room_owner);
+    assert_eq!(
+        member.status.borrow().room_owner.as_deref(),
+        Some(owner_id.as_str())
+    );
+    assert!(member.status.borrow().peers.iter().any(|p| p.is_owner));
+
+    // 5. Non-owner cannot toggle room-wide turbo mode.
+    member.set_turbo_mode(true).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!member.status.borrow().turbo_mode);
+    assert!(!owner.status.borrow().turbo_mode);
+
+    // 6. Owner enables turbo mode -> broadcasts to the entire virtual network.
+    owner.set_turbo_mode(true).await;
+    wait_status(&owner.status, |s| s.turbo_mode).await;
+    wait_status(&member.status, |s| s.turbo_mode).await;
+
+    // 7. Owner leaves -> member automatically inherits room ownership.
+    owner.stop().await;
+    wait_status(&member.status, |s| s.is_room_owner).await;
+
+    member.stop().await;
     relay.stop().await;
 }

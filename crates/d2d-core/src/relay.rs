@@ -17,7 +17,7 @@ use d2d_protocol::{
     MAX_FRAME, MAX_PEERS, QUEUE_DEPTH, VERSION,
     address::LeasePool,
     carrier,
-    config::NodeConfig,
+    config::{NodeConfig, RoomAction},
     control::{Control, PeerAdvert},
     crypto::{self, relay_unwrap, relay_wrap},
     frame::{Header, NodeId},
@@ -203,6 +203,8 @@ struct Room {
     last_used: u64,
     auth: crate::room_auth::RoomAuth,
     debug: crate::diagnostics::RoomLog,
+    owner: Option<NodeId>,
+    turbo_mode: bool,
 }
 #[derive(Default)]
 struct Registry {
@@ -221,6 +223,12 @@ struct RelayState {
     slots: Arc<Semaphore>,
     started: Instant,
     cancel: CancellationToken,
+}
+impl RelayState {
+    #[inline]
+    fn relay_clock_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
 }
 type Shared = Arc<RelayState>;
 
@@ -523,8 +531,15 @@ fn cluster_public_urls(reg: &Registry, config: &RelayConfig) -> Vec<String> {
 }
 
 fn broadcast_peers(reg: &Registry, network: &str) {
+    let (room_owner, room_turbo_mode) = reg
+        .rooms
+        .get(network)
+        .map(|r| (r.owner, r.turbo_mode))
+        .unwrap_or((None, false));
     let msg = json(&Control::Peers {
         peers: peers(reg, network),
+        room_owner,
+        room_turbo_mode,
     });
     if let Some(room) = reg.rooms.get(network) {
         for id in &room.clients {
@@ -865,6 +880,7 @@ fn register(
         credential,
         ip,
         relay_token,
+        room_action,
     } = hello
     else {
         bail!("first message must be hello");
@@ -906,11 +922,34 @@ fn register(
     );
     // If migrating from another cluster relay, drop stale remote record locally.
     reg.remote_clients.remove(&node_id);
+    let has_remote_peers = reg
+        .remote_clients
+        .values()
+        .any(|r| r.network == network_id);
+    let room_active = reg
+        .rooms
+        .get(&network_id)
+        .is_some_and(|r| !r.clients.is_empty())
+        || has_remote_peers;
+    match room_action {
+        RoomAction::Create => {
+            ensure!(!room_active, "房间已存在，请直接加入或更换房间名");
+        }
+        RoomAction::Join => {
+            ensure!(room_active, "房间不存在，请检查房间名或先创建房间");
+        }
+        RoomAction::Auto => {}
+    }
     ensure!(
         reg.rooms.contains_key(&network_id) || reg.rooms.len() < 1024,
         "中继网络数量已达上限"
     );
     let room = reg.rooms.entry(network_id.clone()).or_default();
+    if room.clients.is_empty() && !has_remote_peers {
+        room.owner = None;
+        room.turbo_mode = false;
+        room.auth = crate::room_auth::RoomAuth::default();
+    }
     room.auth.join(&node_id.to_string(), &credential)?;
     room.debug.record(
         &node_id.to_string(),
@@ -918,12 +957,18 @@ fn register(
         serde_json::json!({
             "name": name,
             "client_version": client_version,
-            "source_addr": remote.to_string()
+            "source_addr": remote.to_string(),
+            "room_action": room_action
         }),
     );
     ensure!(room.clients.len() < MAX_PEERS, "网络节点已达上限");
     let lease = room.leases.allocate(node_id, &ip, unix_seconds())?;
     room.clients.insert(node_id);
+    if room.owner.is_none() || room.owner.is_some_and(|o| !room.clients.contains(&o)) {
+        room.owner = Some(node_id);
+    }
+    let room_owner = room.owner;
+    let room_turbo_mode = room.turbo_mode;
     room.last_used = unix_seconds();
     let mut token = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut token);
@@ -946,7 +991,7 @@ fn register(
             udp_rx: ReplayWindow::default(),
             udp_tx: 0,
             bytes: Quota::new(s.config.bytes_per_second),
-            controls: Quota::new(60),
+            controls: Quota::new(120),
             cancel,
         },
     );
@@ -974,6 +1019,8 @@ fn register(
         observed_addr: Some(remote.to_string()),
         relay_version: env!("CARGO_PKG_VERSION").into(),
         cluster_relays: cluster_public_urls(&reg, &s.config),
+        room_owner,
+        room_turbo_mode,
     };
     Ok((node_id, generation, welcome))
 }
@@ -993,6 +1040,14 @@ fn unregister(s: &Shared, id: NodeId, generation: u64) {
             room.debug
                 .record(&id.to_string(), "relay_leave", serde_json::json!({}));
             room.clients.remove(&id);
+            if room.owner == Some(id) {
+                room.owner = room.clients.iter().copied().min();
+            }
+            if room.clients.is_empty() {
+                room.owner = None;
+                room.turbo_mode = false;
+                room.auth = crate::room_auth::RoomAuth::default();
+            }
             room.last_used = unix_seconds();
         }
         gossip_cluster(
@@ -1077,10 +1132,24 @@ async fn serve_socket(s: Shared, mut socket: WebSocket, remote: SocketAddr) {
     unregister(&s, id, generation);
 }
 fn handle_control(s: &Shared, id: NodeId, remote: SocketAddr, control: Control) -> Result<()> {
+    let relay_rx_ms = s.relay_clock_ms();
     let mut reg = s.registry.lock().unwrap();
     let client = reg.clients.get_mut(&id).context("session expired")?;
     ensure!(client.controls.consume(1), "控制消息过于频繁");
     client.last_seen = Instant::now();
+    if let Control::TimeSyncPing { seq, client_tx_ms } = control {
+        let tx = client.tx.clone();
+        drop(reg);
+        let relay_tx_ms = s.relay_clock_ms();
+        let _ = tx.try_send(json(&Control::TimeSyncPong {
+            seq,
+            client_tx_ms,
+            relay_rx_ms,
+            relay_tx_ms,
+            observed_ttl: 0,
+        }));
+        return Ok(());
+    }
     let network = client.network.clone();
     let credential = client.credential.clone();
     let address = client.address;
@@ -1160,6 +1229,17 @@ fn handle_control(s: &Shared, id: NodeId, remote: SocketAddr, control: Control) 
                     },
                 },
             );
+        }
+        Control::SetRoomTurbo { enabled } => {
+            let room = reg.rooms.get_mut(&network).context("missing room")?;
+            ensure!(room.owner == Some(id), "只有房主可以开关强力模式");
+            room.turbo_mode = enabled;
+            room.debug.record(
+                &id.to_string(),
+                "room_turbo_mode",
+                serde_json::json!({ "enabled": enabled }),
+            );
+            broadcast_peers(&reg, &network);
         }
         Control::DebugUpload { events } => {
             ensure!(events.len() <= 48, "too many diagnostic events");
@@ -1297,6 +1377,23 @@ async fn udp_loop(s: Shared) {
             _ = s.cancel.cancelled() => break,
             received = s.udp.recv_from(&mut buf) => {
                 let Ok((n,address)) = received else { continue; };
+                if n == d2d_protocol::timesync::PING_WIRE_LEN {
+                    if let Ok(ping) = d2d_protocol::timesync::TimeSyncPing::decode_udp(&buf[..n]) {
+                        let rx_ms = s.relay_clock_ms();
+                        let pong = d2d_protocol::timesync::TimeSyncPong {
+                            seq: ping.seq,
+                            client_tx_ms: ping.client_tx_ms,
+                            relay_rx_ms: rx_ms,
+                            relay_tx_ms: s.relay_clock_ms(),
+                            observed_ttl: 0,
+                        }
+                        .encode_udp();
+                        if stun_quota.consume(pong.len()) {
+                            let _ = s.udp.send_to(&pong, address).await;
+                        }
+                        continue;
+                    }
+                }
                 if (20..=64).contains(&n) {
                     if let Some(txid) = d2d_protocol::stun::parse_binding_request(&buf[..n]) {
                         let resp = d2d_protocol::stun::binding_response(&txid, canonical(address));

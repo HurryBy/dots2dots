@@ -1,6 +1,6 @@
 use crate::{
     address::Lease,
-    config::IpConfig,
+    config::{IpConfig, RoomAction},
     crypto::{NetworkKey, mac, verify_mac},
     frame::{NodeId, parse_mac},
 };
@@ -182,6 +182,8 @@ pub enum Control {
         ip: IpConfig,
         #[serde(default)]
         relay_token: Option<String>,
+        #[serde(default)]
+        room_action: RoomAction,
     },
     Welcome {
         lease: Lease,
@@ -196,18 +198,41 @@ pub enum Control {
         relay_version: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cluster_relays: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_owner: Option<NodeId>,
+        #[serde(default)]
+        room_turbo_mode: bool,
     },
     Advertise {
         peer: PeerAdvert,
     },
     Peers {
         peers: Vec<PeerAdvert>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_owner: Option<NodeId>,
+        #[serde(default)]
+        room_turbo_mode: bool,
+    },
+    SetRoomTurbo {
+        enabled: bool,
     },
     Heartbeat,
     HeartbeatAck {
         expires_at: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observed_addr: Option<String>,
+    },
+    TimeSyncPing {
+        seq: u32,
+        client_tx_ms: u64,
+    },
+    TimeSyncPong {
+        seq: u32,
+        client_tx_ms: u64,
+        relay_rx_ms: u64,
+        relay_tx_ms: u64,
+        #[serde(default)]
+        observed_ttl: u8,
     },
     QuicObserved {
         address: SocketAddr,
@@ -272,6 +297,10 @@ pub struct PeerSnapshot {
     pub loss_pct: Option<f64>,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bps: f64,
+    #[serde(default)]
+    pub rx_bps: f64,
     pub paths: Vec<PathSnapshot>,
     #[serde(default)]
     pub discovery_complete: bool,
@@ -293,6 +322,8 @@ pub struct PeerSnapshot {
     pub negotiation_label: String,
     #[serde(default)]
     pub negotiation_progress: u8,
+    #[serde(default)]
+    pub is_owner: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -367,6 +398,12 @@ pub struct NodeSnapshot {
     pub discovery_diagnostic: String,
     #[serde(default)]
     pub public_udp_candidates: usize,
+    #[serde(default)]
+    pub turbo_mode: bool,
+    #[serde(default)]
+    pub room_owner: Option<String>,
+    #[serde(default)]
+    pub is_room_owner: bool,
 }
 impl Default for NodeSnapshot {
     fn default() -> Self {
@@ -407,6 +444,9 @@ impl Default for NodeSnapshot {
             lease_expires_at: None,
             discovery_diagnostic: String::new(),
             public_udp_candidates: 0,
+            turbo_mode: false,
+            room_owner: None,
+            is_room_owner: false,
         }
     }
 }

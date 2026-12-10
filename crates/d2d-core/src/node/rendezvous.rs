@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::net::UdpSocket;
 
+#[cfg(test)]
+mod tests;
+
 const LIFETIME: Duration = Duration::from_secs(2);
 const PULSES_MS: [u64; 3] = [0, 90, 250];
 
@@ -55,11 +58,54 @@ impl Listener {
 
 #[derive(Default)]
 pub(super) struct State {
-    first_window: Option<((u64, u64), Instant)>,
+    first_window: Option<Opening>,
     exchange: Option<Exchange>,
 }
 
+struct Opening {
+    scope: (u64, u64),
+    ordinal: u64,
+    deadline: Instant,
+    sampled_batches: u8,
+}
+
 impl State {
+    fn opening(&mut self, scope: (u64, u64), now: Instant) -> &mut Opening {
+        if self
+            .first_window
+            .as_ref()
+            .is_none_or(|old| old.scope != scope)
+        {
+            // A late NAT profile can replace either generation without a renewal.
+            let ordinal = self
+                .first_window
+                .as_ref()
+                .map_or(0, |old| old.ordinal.saturating_add(1));
+            self.first_window = Some(Opening {
+                scope,
+                ordinal,
+                deadline: now + Duration::from_millis(900),
+                sampled_batches: 0,
+            });
+        }
+        self.first_window.as_mut().unwrap()
+    }
+
+    pub(super) fn note_new_post_samples(&mut self, scope: (u64, u64)) {
+        let opening = self.opening(scope, Instant::now());
+        opening.sampled_batches = opening.sampled_batches.saturating_add(1);
+    }
+
+    fn waiting_for_warmup(&mut self, scope: (u64, u64), round: u32, now: Instant) -> bool {
+        // The first TargetReady can have no samples, even before the second
+        // batch of original sockets has opened any mappings. The initial round
+        // brackets two batches; a renewal brackets one. A missing STUN reply
+        // must not indefinitely suppress the additional listener checks.
+        let wanted = if round == 0 { 2 } else { 1 };
+        let opening = self.opening(scope, now);
+        now < opening.deadline && opening.sampled_batches < wanted
+    }
+
     pub(super) fn release_unused(&mut self, keep: &std::collections::HashSet<u16>) {
         if self
             .exchange
@@ -127,8 +173,9 @@ impl PunchState {
     /// Prefer an additional retained mapping in the first trial. The ordinary
     /// puncher already exercises the main socket and its two WAN mappings.
     fn listener(
-        &self,
+        &mut self,
         attempt: u8,
+        peer_generation: u64,
         affinity: Option<(&crate::punch::Plan, SocketAddrV4)>,
     ) -> Option<Listener> {
         if attempt == SEQUENCE_ATTEMPT {
@@ -154,16 +201,29 @@ impl PunchState {
                 target.is_some_and(|ep| ep.ip() == std::net::IpAddr::V4(*want.ip()))
             })
         };
+        let primary = self.sniper_endpoint.filter(|_| self.use_main_udp_sniper);
+        let alternate = self.alternate_sniper_endpoint.filter(|_| primary.is_some());
         let mut listeners = Vec::new();
-        let mut insert = |mapped: SocketAddr, socket: Option<Arc<UdpSocket>>, preferred: bool| {
-            if let SocketAddr::V4(mapped) = mapped
-                && !listeners
-                    .iter()
-                    .any(|(_, l): &(bool, Listener)| l.mapped == mapped)
-            {
-                listeners.push((preferred, Listener { mapped, socket }));
-            }
-        };
+        let mut insert =
+            |mapped: SocketAddr, socket: Arc<UdpSocket>, preferred: bool, renewed: bool| {
+                if [primary, alternate].contains(&Some(mapped)) {
+                    return;
+                }
+                if let SocketAddr::V4(mapped) = mapped
+                    && !listeners
+                        .iter()
+                        .any(|(_, _, l): &(bool, bool, Listener)| l.mapped == mapped)
+                {
+                    listeners.push((
+                        preferred,
+                        renewed,
+                        Listener {
+                            mapped,
+                            socket: Some(socket),
+                        },
+                    ));
+                }
+            };
         for (i, entry) in self
             .renewal
             .sockets
@@ -173,8 +233,9 @@ impl PunchState {
         {
             insert(
                 entry.mapped,
-                Some(entry.socket.clone()),
+                entry.socket.clone(),
                 matches_wan(i, true),
+                true,
             );
         }
         for &(local, mapped) in &self.bound_candidates {
@@ -185,27 +246,75 @@ impl PunchState {
                     .enumerate()
                     .find(|(_, s)| s.local_addr().ok() == Some(local))
             {
-                insert(mapped, Some(socket.clone()), matches_wan(i, false));
+                insert(mapped, socket.clone(), matches_wan(i, false), false);
             }
         }
-        if self.use_main_udp_sniper {
-            for mapped in self
-                .sniper_endpoint
-                .into_iter()
-                .chain(self.alternate_sniper_endpoint)
-            {
-                insert(mapped, None, true);
-            }
+        if listeners.iter().any(|(preferred, _, _)| *preferred) {
+            listeners.retain(|(preferred, _, _)| *preferred);
         }
-        if listeners.is_empty() {
-            return None;
-        }
-        if listeners.iter().any(|(preferred, _)| *preferred) {
-            listeners.retain(|(preferred, _)| *preferred);
-        }
-        let index = usize::from(attempt) % listeners.len();
-        Some(listeners.swap_remove(index).1)
+        let renewed = listeners.partition_point(|(_, renewed, _)| *renewed);
+        let auxiliary = listeners.into_iter().map(|(_, _, l)| l).collect();
+        let main = [primary, alternate]
+            .into_iter()
+            .flatten()
+            .filter_map(|a| match a {
+                SocketAddr::V4(mapped) => Some(Listener {
+                    mapped,
+                    socket: None,
+                }),
+                _ => None,
+            });
+        let ordinal = self
+            .pair
+            .opening((self.generation, peer_generation), Instant::now())
+            .ordinal;
+        choose_listener(
+            attempt,
+            ordinal.max(u64::from(self.renewal.round)),
+            auxiliary,
+            renewed,
+            main,
+        )
     }
+}
+
+/// Each observed WAN on the main socket gets a slot alongside the auxiliary
+/// sockets. Advance the older measurements across rounds even when the array
+/// itself outlives a failed renewal.
+fn choose_listener(
+    attempt: u8,
+    round: u64,
+    mut auxiliary: Vec<Listener>,
+    renewed: usize,
+    main: impl Iterator<Item = Listener>,
+) -> Option<Listener> {
+    let main: Vec<_> = main.collect();
+    let slots = usize::from(ATTEMPTS) - main.len();
+    let (new, original) = auxiliary.split_at_mut(renewed);
+    let original_turn = if renewed == 0 { round } else { round / 2 };
+    for (listeners, turn) in [(new, round.saturating_sub(1) / 2), (original, original_turn)] {
+        if !listeners.is_empty() {
+            let n = listeners.len() as u64;
+            let offset = (turn % n) * slots as u64 % n;
+            listeners.rotate_left(offset as usize);
+        }
+    }
+    if renewed > 0 && round.is_multiple_of(2) {
+        auxiliary.rotate_left(renewed);
+    }
+    let mut auxiliary = auxiliary.into_iter();
+    let mut window: Vec<_> = auxiliary
+        .next()
+        .into_iter()
+        .chain(main)
+        .chain(auxiliary)
+        .take(usize::from(ATTEMPTS))
+        .collect();
+    if window.is_empty() {
+        return None;
+    }
+    let index = usize::from(attempt) % window.len();
+    Some(window.swap_remove(index))
 }
 
 /// The fixed listener coordinates an asymmetric pair. All other combinations
@@ -274,24 +383,33 @@ impl Engine<'_> {
             return;
         };
         let sequence = sequence_remote(p, &self.local_profile).is_some();
+        // D2D/2 guardrail: skip legacy single-port udp_pair storms against multi-blade,
+        // PBA, or high-drift Symmetric peers (unless exact easy_sequence applies), preventing
+        // the campus NAT PPS/conntrack blackhole observed in v0.2.4.
+        let remote_is_hard_sym = p.remote_profile.as_ref().is_some_and(|prof| {
+            !crate::punch::is_cone_mapping(&prof.mapping)
+                && (prof.blades.len() > 1
+                    || prof.port_mode == "pba"
+                    || prof.port_mode == "sequential_pba"
+                    || prof.drift_per_sec > 30)
+        });
+        if remote_is_hard_sym && !sequence {
+            return;
+        }
         let wait_for_target = p
             .remote_plan
             .as_ref()
             .is_some_and(|r| r.sniper_endpoint.is_none());
         let state = self.peers.get_mut(&id).unwrap().punch.as_mut().unwrap();
-        if wait_for_target && state.sniper_endpoint.is_some() && !state.target_ready_rx {
-            let scope = (sender_generation, receiver_generation);
-            if state.pair.first_window.is_none_or(|(old, _)| old != scope) {
-                state.pair.first_window =
-                    Some((scope, Instant::now() + Duration::from_millis(900)));
-            }
-            if state
-                .pair
-                .first_window
-                .is_some_and(|(_, deadline)| Instant::now() < deadline)
-            {
-                return;
-            }
+        if wait_for_target
+            && state.sniper_endpoint.is_some()
+            && state.pair.waiting_for_warmup(
+                (sender_generation, receiver_generation),
+                state.renewal.round,
+                Instant::now(),
+            )
+        {
+            return;
         }
         let attempt = match &state.pair.exchange {
             Some(x)
@@ -312,7 +430,7 @@ impl Engine<'_> {
             _ if sequence => SEQUENCE_ATTEMPT,
             _ => 0,
         };
-        let Some(local) = state.listener(attempt, None) else {
+        let Some(local) = state.listener(attempt, receiver_generation, None) else {
             return;
         };
         let offer = Check {
@@ -377,7 +495,8 @@ impl Engine<'_> {
                 }) {
                     return;
                 }
-                let Some(local) = state.listener(message.attempt, Some((plan, message.endpoint)))
+                let Some(local) =
+                    state.listener(message.attempt, remote_gen, Some((plan, message.endpoint)))
                 else {
                     return;
                 };

@@ -2,7 +2,8 @@
 mod easy_sequence;
 mod rendezvous;
 use crate::{
-    device, diagnostics, discovery, exit_nat, nat, net_env, port_mapping, punch, punch_renewal,
+    clock_sync, device, diagnostics, discovery, exit_nat, nat, net_env, port_mapping, punch,
+    punch_engine, punch_renewal,
     relay::unix_seconds,
     selection,
     shared_udp::InterfaceUdp,
@@ -19,6 +20,7 @@ use d2d_protocol::{
     crypto::{self, Identity, NetworkKey, PendingHandshake, Session},
     frame::{self, Header, IpPacketInfo, NodeId},
     path::{PathKey, PathKind, Scheduler},
+    punch_v2::{PUNCH_V2_CONTROL_TAG, PUNCH_V2_PROBE_TAG, PunchProbeV2, PunchV2Msg},
     replay::ReplayWindow,
     stun,
 };
@@ -205,6 +207,7 @@ enum Command {
         answer: oneshot::Sender<Result<()>>,
     },
     ForcePath(Option<String>, oneshot::Sender<()>),
+    SetTurboMode(bool),
     AndroidFd(i32),
     ExportDebug {
         answer: oneshot::Sender<Result<serde_json::Value>>,
@@ -271,6 +274,9 @@ pub struct NodeHandle {
     pub(crate) log: diagnostics::Shared,
 }
 impl NodeHandle {
+    pub async fn set_turbo_mode(&self, enabled: bool) {
+        let _ = self.commands.send(Command::SetTurboMode(enabled)).await;
+    }
     pub async fn export_debug(&self) -> serde_json::Value {
         let (answer, receive) = oneshot::channel();
         let room = if self
@@ -660,6 +666,8 @@ pub fn start_node(mut config: NodeConfig) -> Result<NodeHandle> {
             if message.contains("密码错误")
                 || message.contains("已锁定")
                 || message.contains("需升级客户端")
+                || message.contains("房间不存在")
+                || message.contains("房间已存在")
             {
                 status_tx.send_modify(|s| {
                     s.state = "rejected".into();
@@ -785,6 +793,7 @@ struct Peer {
     last_tcp_punch: Instant,
     tcp_punch_round: u64,
     tcp_punch_rx_round: u64,
+    held_tcp: tcp_punch::held::HeldConnects,
     dead_tcp_targets: HashMap<SocketAddr, (u8, Instant)>,
     direct_established: CancellationToken,
     witness_sent: HashSet<SocketAddr>,
@@ -797,6 +806,8 @@ struct Peer {
     discovery_done: bool,
     tx_bytes: u64,
     rx_bytes: u64,
+    last_rates: (Instant, u64, u64),
+    v2_reliable: punch_engine::ReliablePunchQueue,
 }
 impl Peer {
     /// The currently usable data path may be the relay while nomination is still
@@ -828,7 +839,7 @@ impl Peer {
         self.probe_cursor = 0;
         self.dial_cursor = 0;
         self.last_dial = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
-        if !self.agreement.has_direct_primary() {
+        if !self.agreement.has_direct_primary() && self.direct_established.is_cancelled() {
             self.direct_established = CancellationToken::new();
         }
     }
@@ -914,6 +925,7 @@ impl Peer {
     fn install_session(&mut self, session: Session) {
         let first = self.session.is_none();
         if first {
+            self.held_tcp.cancel_pending();
             self.agreement = selection::Agreement::new(session.id);
         }
         if let Some(old) = self.session.replace(session) {
@@ -996,6 +1008,7 @@ struct Engine<'a> {
     profile_revision: u64,
     nat_report: nat::NatReport,
     punch_slots: Arc<Semaphore>,
+    held_tcp_slots: Arc<Semaphore>,
     relay_version: String,
     active_relay_url: String,
     relay_statuses: Vec<RelayStatusSnapshot>,
@@ -1006,6 +1019,13 @@ struct Engine<'a> {
     exit_rx: mpsc::Receiver<(NodeId, Vec<u8>)>,
     last_relay_register: Option<Instant>,
     log: diagnostics::Shared,
+    relay_clock: Arc<clock_sync::RelayClock>,
+    conntrack_guard: punch_engine::ConntrackGuard,
+    blade_affinity: punch_engine::BladeAffinityCache,
+    turbo_mode: bool,
+    room_owner: Option<NodeId>,
+    timesync_burst_left: u8,
+    last_timesync: Instant,
     uploaded_seq: u64,
     export_pending: Option<(
         u64,
@@ -1316,6 +1336,7 @@ async fn run_session(
         credential: key.room_credential(),
         ip: config.ip.clone(),
         relay_token,
+        room_action: config.room_action,
     };
     ws.send(Message::Text(serde_json::to_string(&hello)?.into()))
         .await?;
@@ -1333,6 +1354,8 @@ async fn run_session(
         welcome_observed,
         welcome_relay_version,
         welcome_cluster_relays,
+        welcome_room_owner,
+        welcome_room_turbo,
     ) = match welcome {
         Control::Welcome {
             lease,
@@ -1344,6 +1367,8 @@ async fn run_session(
             observed_addr,
             relay_version,
             cluster_relays,
+            room_owner,
+            room_turbo_mode,
         } => (
             lease,
             peers,
@@ -1354,10 +1379,14 @@ async fn run_session(
             observed_addr,
             relay_version,
             cluster_relays,
+            room_owner,
+            room_turbo_mode,
         ),
         Control::Error { message } => bail!("{message}"),
         _ => bail!("中继返回了无效的欢迎消息"),
     };
+    // Once admitted into the room, subsequent automatic reconnects should rejoin seamlessly.
+    config.room_action = d2d_protocol::config::RoomAction::Auto;
     for cr in &welcome_cluster_relays {
         if let Ok(parsed) = NodeConfig::normalize_relay_str(cr) {
             if !learned_relays.contains(&parsed) && learned_relays.len() < 16 {
@@ -1658,6 +1687,9 @@ async fn run_session(
             "tun".into()
         };
         s.advertise_exit_node = config.advertise_exit_node;
+        s.room_owner = welcome_room_owner.map(|id| id.to_string());
+        s.is_room_owner = welcome_room_owner == Some(identity.id);
+        s.turbo_mode = welcome_room_turbo;
         s.tun_active = tun.is_some();
         s.interface_name = tun.as_ref().map(|d| d.name.clone());
         s.encrypted = true;
@@ -1764,6 +1796,7 @@ async fn run_session(
         profile_revision: 1,
         nat_report: nat::NatReport::default(),
         punch_slots: Arc::new(Semaphore::new(punch::SOCKETS_TOTAL)),
+        held_tcp_slots: Arc::new(Semaphore::new(tcp_punch::held::GLOBAL_LIMIT)),
         relay_version: effective_relay_version,
         active_relay_url,
         relay_statuses,
@@ -1774,6 +1807,15 @@ async fn run_session(
         exit_rx,
         last_relay_register: None,
         log,
+        relay_clock: Arc::new(clock_sync::RelayClock::new()),
+        conntrack_guard: punch_engine::ConntrackGuard::new(),
+        blade_affinity: punch_engine::BladeAffinityCache::default(),
+        turbo_mode: welcome_room_turbo,
+        room_owner: welcome_room_owner,
+        timesync_burst_left: 5,
+        last_timesync: Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .unwrap_or_else(Instant::now),
         uploaded_seq: 0,
         export_pending: None,
         export_after: None,
@@ -2281,6 +2323,7 @@ impl Engine<'_> {
                 self.config.transport = path;
                 self.last_relay_register = None;
                 for peer in self.peers.values_mut() {
+                    peer.held_tcp.cancel_pending();
                     peer.scheduler.selected = None;
                     peer.scheduler.locked = false;
                     peer.agreement.failed();
@@ -2288,6 +2331,30 @@ impl Engine<'_> {
                 }
                 self.snapshot();
                 let _ = answer.send(());
+            }
+            Command::SetTurboMode(enabled) => {
+                if self.room_owner.is_some() && self.room_owner != Some(self.identity.id) {
+                    self.trace(
+                        "turbo_mode_denied",
+                        serde_json::json!({"enabled": enabled, "reason": "not_room_owner"}),
+                    );
+                } else {
+                    let _ = self.control(Control::SetRoomTurbo { enabled });
+                    self.turbo_mode = enabled;
+                    if enabled {
+                        let now = Instant::now();
+                        for peer in self.peers.values_mut() {
+                            if !peer.agreement.has_direct_primary() {
+                                peer.next_punch_attempt = now;
+                                if let Some(state) = &mut peer.punch {
+                                    state.renewal.next_at = now;
+                                }
+                            }
+                        }
+                    }
+                    self.trace("turbo_mode", serde_json::json!({"enabled": enabled}));
+                    self.snapshot();
+                }
             }
             #[cfg(test)]
             Command::BlockDirect(blocked) => {
@@ -2697,23 +2764,40 @@ impl Engine<'_> {
                         stage4_synced: false,
                     });
                 }
-                let fake_sock =
-                    Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-                let fake_ep = if fixture == ConeFixture::RetainedListenerOnly {
-                    self.block_main_udp = true;
-                    fake_sock.local_addr().unwrap()
-                } else {
-                    SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), fake_lan_port)
-                };
+                let count = if matches!(fixture, ConeFixture::ObservedAuxiliary | ConeFixture::AlternateWanOnly) {
+                    punch::SOCKETS_PER_PEER
+                } else { 1 };
+                let mut sockets = Vec::with_capacity(count);
+                let mut candidates = Vec::with_capacity(count);
+                let mut bound_candidates = Vec::new();
+                let mut next_fake = fake_lan_port;
+                for _ in 0..count {
+                    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    let local = socket.local_addr().unwrap();
+                    let mapped = if fixture == ConeFixture::RetainedListenerOnly {
+                        self.block_main_udp = true;
+                        local
+                    } else {
+                        if next_fake == real_udp_ep.port() { next_fake = next_fake.wrapping_add(1).max(1024); }
+                        let ep = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), next_fake);
+                        next_fake = next_fake.wrapping_add(1).max(1024);
+                        ep
+                    };
+                    sockets.push(socket);
+                    candidates.push(mapped);
+                    if fixture != ConeFixture::AuxiliaryTimeout { bound_candidates.push((local, mapped)); }
+                }
+                let measured = fixture != ConeFixture::AuxiliaryTimeout;
+                let sniper_endpoint = measured.then(|| candidates[0]);
                 let _ = self
                     .handle_event(NetworkEvent::PunchReady {
                         peer: id,
                         generation,
-                        bound_candidates: if fixture == ConeFixture::AuxiliaryTimeout { Vec::new() } else { vec![(fake_sock.local_addr().unwrap(), fake_ep)] },
-                        sockets: vec![fake_sock],
-                        candidates: vec![fake_ep],
-                        sniper_endpoint: (fixture != ConeFixture::AuxiliaryTimeout).then_some(fake_ep),
-                        stun_verified: fixture != ConeFixture::AuxiliaryTimeout,
+                        bound_candidates,
+                        sockets,
+                        candidates,
+                        sniper_endpoint,
+                        stun_verified: measured,
                         permits: Vec::new(),
                     })
                     .await;
@@ -2835,6 +2919,33 @@ impl Engine<'_> {
             }
         }
     }
+    async fn route_ready(&mut self, peer: NodeId, route: Route) {
+        self.trace("route_ready",serde_json::json!({"peer":peer.to_string(),"transport":route.key().kind.as_str(),"endpoint":route.key().endpoint}));
+        let immediate_probe = if let Some(p) = self.peers.get_mut(&peer) {
+            let key = route.key();
+            p.remember_route(route.clone());
+            matches!(route, Route::Tcp { .. })
+                && p.session.is_some()
+                && p.needs_direct_upgrade(self.config.transport.as_deref())
+                && !self
+                    .probes
+                    .iter()
+                    .any(|((pid, _), (k, _, _))| *pid == peer && *k == key)
+        } else {
+            false
+        };
+        if immediate_probe {
+            let nonce = rand::random::<u64>();
+            let ping = frame::Probe::Ping(nonce).encode();
+            let path = route.key();
+            if self.send_payload(peer, &ping, Some(route)).await.is_ok() {
+                self.probes.insert((peer, nonce), (path, Instant::now(), false));
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.discovery_probes_sent += 1;
+                }
+            }
+        }
+    }
     async fn handle_event(&mut self, event: NetworkEvent) -> Result<()> {
         match event {
             NetworkEvent::Control(c) => {
@@ -2871,30 +2982,39 @@ impl Engine<'_> {
                     tracing::trace!(%error,"dropped unauthenticated/unusable packet");
                 }
             }
-            NetworkEvent::RouteReady { peer, route } => {
-                self.trace("route_ready",serde_json::json!({"peer":peer.to_string(),"transport":route.key().kind.as_str(),"endpoint":route.key().endpoint}));
-                let immediate_probe = if let Some(p) = self.peers.get_mut(&peer) {
-                    let key = route.key();
-                    p.remember_route(route.clone());
-                    matches!(route, Route::Tcp { .. })
-                        && p.session.is_some()
-                        && p.needs_direct_upgrade(self.config.transport.as_deref())
-                        && !self
-                            .probes
-                            .iter()
-                            .any(|((pid, _), (k, _, _))| *pid == peer && *k == key)
-                } else {
-                    false
-                };
-                if immediate_probe {
-                    let nonce = rand::random::<u64>();
-                    let ping = frame::Probe::Ping(nonce).encode();
-                    let path = route.key();
-                    if self.send_payload(peer, &ping, Some(route)).await.is_ok() {
-                        self.probes.insert((peer, nonce), (path, Instant::now(), false));
-                        if let Some(p) = self.peers.get_mut(&peer) {
-                            p.discovery_probes_sent += 1;
+            NetworkEvent::RouteReady { peer, route } => self.route_ready(peer, route).await,
+            NetworkEvent::HeldTcpFinished { peer, target, ticket, result } => {
+                let Some(p) = self.peers.get_mut(&peer) else { return Ok(()) };
+                let Some(attempt) = p.held_tcp.finish(target, ticket) else { return Ok(()) };
+                let authorized = p.agreement.scope == attempt.scope && p.advert.tcp.contains(&target)
+                    && !p.agreement.has_direct_primary() && self.config.transport.as_deref().is_none_or(|t| t == "tcp")
+                    && p.session.as_ref().is_some_and(|s| !s.expired());
+                let mut detail = attempt.detail(peer, "finished");
+                let route = if authorized {
+                    result.and_then(|stream| {
+                        let local = transport::canonical(stream.local_addr()?);
+                        if local.port() != attempt.bound.port() || (!attempt.bound.ip().is_unspecified() && local.ip() != attempt.bound.ip())
+                            || transport::canonical(stream.peer_addr()?) != target {
+                            return Err(std::io::Error::other("held TCP socket tuple changed"));
                         }
+                        transport::spawn_tcp(stream, self.event_tx.clone(), self.cancel.clone())
+                            .map_err(std::io::Error::other)
+                    })
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted,"candidate withdrawn"))
+                };
+                match route {
+                    Ok(route) => {
+                        let connection = route.key().connection_id;
+                        p.held_tcp.registered(connection, attempt);
+                        detail["connection_id"] = connection.to_string().into();
+                        detail["outcome"] = "stream_registered".into();
+                        self.trace("tcp_held_connect",detail);
+                        self.route_ready(peer, route).await;
+                    }
+                    Err(error) => {
+                        detail["outcome"] = error.to_string().into();
+                        self.trace("tcp_held_connect",detail);
                     }
                 }
             }
@@ -3359,7 +3479,36 @@ impl Engine<'_> {
                 }
                 Ok(())
             }
-            Control::Peers { peers } => self.update_peers(peers),
+            Control::Peers {
+                peers,
+                room_owner,
+                room_turbo_mode,
+            } => {
+                if room_owner.is_some() {
+                    self.room_owner = room_owner;
+                }
+                if self.turbo_mode != room_turbo_mode {
+                    self.turbo_mode = room_turbo_mode;
+                    if room_turbo_mode {
+                        let now = Instant::now();
+                        for peer in self.peers.values_mut() {
+                            if !peer.agreement.has_direct_primary() {
+                                peer.next_punch_attempt = now;
+                                if let Some(state) = &mut peer.punch {
+                                    state.renewal.next_at = now;
+                                }
+                            }
+                        }
+                    }
+                    self.trace(
+                        "room_turbo_synced",
+                        serde_json::json!({"enabled": room_turbo_mode}),
+                    );
+                }
+                let res = self.update_peers(peers);
+                self.snapshot();
+                res
+            }
             Control::HeartbeatAck {
                 expires_at,
                 observed_addr,
@@ -3390,6 +3539,36 @@ impl Engine<'_> {
                             m.confirm(now);
                         }
                     }
+                }
+                Ok(())
+            }
+            Control::TimeSyncPong {
+                seq,
+                client_tx_ms,
+                relay_rx_ms,
+                relay_tx_ms,
+                observed_ttl,
+            } => {
+                let rx_ms = self.relay_clock.local_now_ms();
+                let (rtt_ms, offset_ms, uncertainty_ms) = self.relay_clock.record_pong(
+                    client_tx_ms,
+                    relay_rx_ms,
+                    relay_tx_ms,
+                    rx_ms,
+                    observed_ttl,
+                );
+                self.conntrack_guard.record_success();
+                if seq <= 5 || seq % 10 == 0 {
+                    self.trace(
+                        "timesync_pong",
+                        serde_json::json!({
+                            "seq": seq,
+                            "rtt_ms": rtt_ms,
+                            "offset_ms": offset_ms,
+                            "uncertainty_ms": uncertainty_ms,
+                            "observed_ttl": observed_ttl
+                        }),
+                    );
                 }
                 Ok(())
             }
@@ -3480,6 +3659,7 @@ impl Engine<'_> {
             .map(|(_, r)| r.clone())
     }
     fn trim_punch_sockets_after_direct(p: &mut Peer) {
+        p.held_tcp.cancel_pending();
         let selected_port = p
             .scheduler
             .selected
@@ -3574,6 +3754,7 @@ impl Engine<'_> {
                     new_ips.sort();
                     new_ips.dedup();
                     let ip_set_changed = old_ips != new_ips;
+                    peer.held_tcp.withdraw(&advert.tcp);
                     peer.advert = advert;
                     if changed {
                         peer.predicted = discovery::profiled_candidates(
@@ -3663,6 +3844,7 @@ impl Engine<'_> {
                     last_tcp_punch: before,
                     tcp_punch_round: 0,
                     tcp_punch_rx_round: 0,
+                    held_tcp: Default::default(),
                     dead_tcp_targets: HashMap::new(),
                     direct_established: CancellationToken::new(),
                     witness_sent: HashSet::new(),
@@ -3675,6 +3857,8 @@ impl Engine<'_> {
                     discovery_done: false,
                     tx_bytes: 0,
                     rx_bytes: 0,
+                    last_rates: (Instant::now(), 0, 0),
+                    v2_reliable: punch_engine::ReliablePunchQueue::default(),
                 },
             );
         }
@@ -4061,6 +4245,12 @@ impl Engine<'_> {
                 // Authenticated packets may update the observed endpoint (NAT rebinding).
                 peer.remember_route(route.clone());
                 if route.key().kind.is_direct() {
+                    if let Route::Tcp { address, connection_id, .. } = &route
+                        && let Some(attempt) = peer.held_tcp.authenticated(*connection_id, *address) {
+                        let mut detail = attempt.detail(h.source, "authenticated");
+                        detail["connection_id"] = connection_id.to_string().into();
+                        self.log.lock().unwrap().record("tcp_held_connect", detail);
+                    }
                     peer.direct_established.cancel();
                 }
                 let witness_target = match &route {
@@ -4347,6 +4537,102 @@ impl Engine<'_> {
                         let sync_msg: punch::SyncMessage = serde_json::from_slice(&payload[1..])?;
                         self.receive_punch_sync(h.source, sync_msg);
                     }
+                    PUNCH_V2_PROBE_TAG => {
+                        let probe = PunchProbeV2::decode(&payload)?;
+                        if let Some(addr) = route.remote_addr() {
+                            if addr.is_ipv4() {
+                                self.blade_affinity.record_hit(h.source, addr.ip());
+                            }
+                        }
+                        if !probe.is_pong {
+                            // EasyTier Observer reverse-reply: bounce Pong immediately back to the
+                            // exact observed source SocketAddr so Asymmetric/CGNAT pinholes open.
+                            let pong = PunchProbeV2 {
+                                is_pong: true,
+                                relay_ts_ms: (self.relay_clock.relay_now_ms() & 0xffff_ffff) as u32,
+                                ..probe
+                            }
+                            .encode();
+                            let _ = self.send_payload(h.source, &pong, Some(route.clone())).await;
+                        }
+                    }
+                    PUNCH_V2_CONTROL_TAG => {
+                        let msg = PunchV2Msg::decode(&payload)?;
+                        match msg {
+                            PunchV2Msg::ScheduleProposal {
+                                session_id, seq, ..
+                            } => {
+                                let (_, unc, _) = self.relay_clock.stats();
+                                let ack = PunchV2Msg::ScheduleAck {
+                                    session_id,
+                                    seq,
+                                    accepted: true,
+                                    local_clock_uncertainty_ms: unc,
+                                };
+                                if let Ok(wire) = ack.encode() {
+                                    let _ = self.send_payload(h.source, &wire, Some(Route::RelayTcp)).await;
+                                }
+                            }
+                            PunchV2Msg::ScheduleAck { seq, .. }
+                            | PunchV2Msg::BracketAck { seq, .. } => {
+                                if let Some(p) = self.peers.get_mut(&h.source) {
+                                    p.v2_reliable.ack(seq);
+                                }
+                            }
+                            PunchV2Msg::BracketReport {
+                                session_id,
+                                window_id,
+                                seq,
+                                pre_samples,
+                                post_samples,
+                                blades,
+                                pba_blocks,
+                                drift_per_sec,
+                                ..
+                            } => {
+                                let ack = PunchV2Msg::BracketAck {
+                                    session_id,
+                                    window_id,
+                                    seq,
+                                };
+                                if let Ok(wire) = ack.encode() {
+                                    let _ = self.send_payload(h.source, &wire, Some(Route::RelayTcp)).await;
+                                }
+                                let preferred = self.blade_affinity.preferred_blade(&h.source);
+                                if let Some(p) = self.peers.get_mut(&h.source) {
+                                    let targets = punch_engine::build_bracket_targets(
+                                        &pre_samples,
+                                        &post_samples,
+                                        &blades,
+                                        &pba_blocks,
+                                        drift_per_sec,
+                                        1000,
+                                        preferred,
+                                        p.remote_profile.as_ref(),
+                                        512,
+                                    );
+                                    if let Some(state) = &mut p.punch {
+                                        for ep in post_samples {
+                                            if !state.post_candidates.contains(&ep)
+                                                && state.post_candidates.len() < 48
+                                            {
+                                                state.post_candidates.push(ep);
+                                            }
+                                        }
+                                        for ep in targets {
+                                            if !state.priority_targets.contains(&ep)
+                                                && state.priority_targets.len() < 1024
+                                            {
+                                                state.priority_targets.push(ep);
+                                            }
+                                        }
+                                        state.post_warmup_received = true;
+                                    }
+                                }
+                            }
+                            PunchV2Msg::Capability(_) | PunchV2Msg::Abort { .. } => {}
+                        }
+                    }
                     NAT_PROFILE_MSG => {
                         ensure!(payload.len() <= 1600, "oversized nat profile");
                         let mut prof: d2d_protocol::control::NatProfile =
@@ -4567,6 +4853,8 @@ impl Engine<'_> {
                                 &p.advert.tcp,
                                 |ep| is_valid_peer_ep(ep) && !suppressed_targets.contains(ep),
                             );
+                            let held_candidates = sync.held_endpoints(peer_reverse, p.remote_profile.as_ref(), &p.advert.tcp,
+                                |ep| is_valid_peer_ep(ep) && !suppressed_targets.contains(ep));
                             let mut valid_tcp: Vec<SocketAddr> = sync
                                 .candidates
                                 .into_iter()
@@ -4689,26 +4977,24 @@ impl Engine<'_> {
                                         self.event_tx.clone(), self.network_cancel.clone(), direct_established.clone(),
                                     );
                                 }
-                                tcp_punch::spawn_tcp_punch(
-                                    tcp_punch::TcpPunchParams {
-                                        round: sync.round,
-                                        peer: h.source,
-                                        local_v4,
-                                        local_v6,
-                                        tcp_port: self.tcp_port_local,
-                                        role,
-                                        peer_stable,
-                                        reverse_listener: peer_reverse,
-                                        targets,
-                                        suppressed_targets,
-                                        initial_delay,
-                                        use_low_ttl,
-                                        double_nat: self.local_profile.double_nat,
-                                        direct_established,
-                                    },
-                                    self.event_tx.clone(),
-                                    self.cancel.clone(),
-                                );
+                                let mut params = tcp_punch::TcpPunchParams {
+                                    round: sync.round,
+                                    peer: h.source,
+                                    local_v4,
+                                    local_v6,
+                                    tcp_port: self.tcp_port_local,
+                                    role, peer_stable, reverse_listener: peer_reverse,
+                                    targets, suppressed_targets, held: Default::default(),
+                                    initial_delay, use_low_ttl, double_nat: self.local_profile.double_nat,
+                                    observed_ttl: self.relay_clock.stats().2,
+                                    turbo_mode: self.turbo_mode,
+                                    direct_established,
+                                };
+                                if let Some(scope) = sync.scope.filter(|&scope| scope != 0 && p.agreement.ready) {
+                                    params.held = p.held_tcp.reconcile(&params, scope, &held_candidates,
+                                        &self.held_tcp_slots, &self.event_tx, &self.network_cancel);
+                                }
+                                tcp_punch::spawn_tcp_punch(params, self.event_tx.clone(), self.cancel.clone());
                             }
                         }
                     }
@@ -5773,6 +6059,31 @@ impl Engine<'_> {
         if self.tick % 125 == 1 {
             self.control(Control::Heartbeat)?;
         }
+        let timesync_due = if self.timesync_burst_left > 0 {
+            self.last_timesync.elapsed() >= Duration::from_millis(180)
+        } else {
+            self.last_timesync.elapsed() >= Duration::from_secs(15)
+        };
+        if timesync_due {
+            self.last_timesync = Instant::now();
+            if self.timesync_burst_left > 0 {
+                self.timesync_burst_left -= 1;
+            }
+            let (seq, client_tx_ms) = self.relay_clock.next_ping();
+            let _ = self.control(Control::TimeSyncPing { seq, client_tx_ms });
+        }
+        let now_retransmit = Instant::now();
+        let mut retransmits: Vec<(NodeId, Vec<u8>)> = Vec::new();
+        for (&pid, p) in &mut self.peers {
+            for msg in p.v2_reliable.due_retransmits(now_retransmit) {
+                if let Ok(wire) = msg.encode() {
+                    retransmits.push((pid, wire));
+                }
+            }
+        }
+        for (pid, wire) in retransmits {
+            let _ = self.send_payload(pid, &wire, Some(Route::RelayTcp)).await;
+        }
         let needs_relay_udp = self.config.transport.as_deref() == Some("relay_udp")
             || self.peers.values().any(|p| {
                 (!p.discovery_done && p.scheduler.selected.is_none())
@@ -6220,7 +6531,7 @@ impl Engine<'_> {
             if self.identity.id < id
                 && !has_direct
                 && peer.discovered.elapsed() >= Duration::from_secs(5)
-                && peer.last_tcp_punch.elapsed() >= Duration::from_secs(14)
+                && peer.last_tcp_punch.elapsed() >= tcp_punch::ROUND_INTERVAL
                 && self.config.transport.as_deref().is_none_or(|t| t == "tcp")
                 && (peer_has_public_tcp || !my_tcp_cands.is_empty())
             {
@@ -6834,6 +7145,7 @@ impl Engine<'_> {
         self.profile_revision += 1;
         self.publish()?;
         for peer in self.peers.values_mut() {
+            peer.held_tcp.cancel_pending();
             for route in peer.routes.values_mut() {
                 if let Route::UdpFrom { address, local_ip } = route
                     && previous_local.contains(local_ip)
@@ -7484,7 +7796,11 @@ impl Engine<'_> {
         state.early_ready = None;
         state.announced = false;
         state.fire_at = None;
-        state.post_candidates.clear();
+        // D2D/2 fix: preserve recent bracket candidates across renewals instead of wiping them mid-sweep.
+        if state.post_candidates.len() > 32 {
+            let keep_from = state.post_candidates.len() - 32;
+            state.post_candidates.drain(..keep_from);
+        }
         let detail = serde_json::json!({"peer":id.to_string(),"role":request.role,"round":request.round,
             "generation":state.generation.to_string(),"local_ip":request.source,"measured":fresh,"fixed_endpoint":state.sniper_endpoint,
             "use_main_udp_sniper":state.use_main_udp_sniper,"original_sockets":state.sockets.len()});
@@ -7602,6 +7918,7 @@ impl Engine<'_> {
                         punch::SyncAction::TargetReady => {
                             state.target_ready_rx = true;
                             state.target_wait_until = None;
+                            let mut new_post_samples = false;
                             // Validate post-warmup PBA sentinel endpoints (`STUN_after`):
                             // accept exact advertised blade IPs or sibling blades in the
                             // exact same public IPv4 `/24` CGNAT pool (e.g. `116.162.236.0/24`).
@@ -7634,11 +7951,16 @@ impl Engine<'_> {
                                     {
                                         if ep.port() > existing.port() {
                                             *existing = ep;
+                                            new_post_samples = true;
                                         }
                                     } else if state.post_candidates.len() < 20 {
                                         state.post_candidates.push(ep);
+                                        new_post_samples = true;
                                     }
                                 }
+                            }
+                            if new_post_samples && let Some(remote) = remote {
+                                state.pair.note_new_post_samples((state.generation, remote));
                             }
                             if state.sniper_endpoint.is_some()
                                 && peer_sniper.is_none()
@@ -8620,7 +8942,7 @@ impl Engine<'_> {
                     (
                         true,
                         "handshake".to_string(),
-                        "正在协商".to_string(),
+                        "阶段 0 · 建立加密握手".to_string(),
                         18u8,
                         "正在建立端到端加密会话…".to_string(),
                     )
@@ -8636,7 +8958,7 @@ impl Engine<'_> {
                     (
                         true,
                         "confirming".to_string(),
-                        "正在协商".to_string(),
+                        "阶段 5 · 确认直连主线路".to_string(),
                         92u8,
                         "直连已打通，正在与对端确认主线路…".to_string(),
                     )
@@ -8646,38 +8968,46 @@ impl Engine<'_> {
                             punch::PunchRole::ConeSniper => (
                                 true,
                                 "cone_sniper".to_string(),
-                                "正在协商".to_string(),
+                                "阶段 4 · 固定端口高频扫洞".to_string(),
                                 85u8,
                                 "中继已保障通信，正在以固定端口高频扫描对端多刀片 CGNAT…".to_string(),
                             ),
                             punch::PunchRole::SymmetricTarget => (
                                 true,
                                 "symmetric_target".to_string(),
-                                "正在协商".to_string(),
+                                "阶段 4 · 256 路端口阵列".to_string(),
                                 85u8,
                                 "中继已保障通信，已展开 256 路端口阵列锁定对端锥形端口…".to_string(),
                             ),
                             _ => (
                                 true,
                                 "birthday_array".to_string(),
-                                "正在协商".to_string(),
+                                "阶段 4 · 双端同步生日攻击".to_string(),
                                 82u8,
                                 "中继已保障通信，正在执行双端多套接字阵列全端口穿洞…".to_string(),
                             ),
                         }
-                    } else if p.punch.is_some() || p.tcp_punch_round > 0 {
+                    } else if p.tcp_punch_round > 0 {
+                        (
+                            true,
+                            "tcp_punch".to_string(),
+                            "阶段 3 · TCP 同步穿洞".to_string(),
+                            68u8,
+                            "中继已保障通信，正在执行多端口预测打洞与 TCP 同步穿洞…".to_string(),
+                        )
+                    } else if p.punch.is_some() {
                         (
                             true,
                             "deep_punch".to_string(),
-                            "正在协商".to_string(),
-                            58u8,
-                            "中继已保障通信，正在执行多端口预测打洞与 TCP 同步穿洞…".to_string(),
+                            "阶段 2 · 多端口夹逼打洞".to_string(),
+                            54u8,
+                            "中继已保障通信，正在执行同步多端口夹逼预测打洞…".to_string(),
                         )
                     } else {
                         (
                             true,
                             "probing".to_string(),
-                            "正在协商".to_string(),
+                            "阶段 1 · 直连与常规探测".to_string(),
                             34u8,
                             "中继已保障通信，正在探测 IPv6、网关自动映射与常规直连…".to_string(),
                         )
@@ -8686,7 +9016,7 @@ impl Engine<'_> {
                     (
                         false,
                         "sustained_probe".to_string(),
-                        "继续探测直连".to_string(),
+                        "阶段 6 · 后台持续打洞".to_string(),
                         100u8,
                         if chosen.as_ref().is_some_and(|k| k.kind == PathKind::PeerRelay) {
                             "当前通过加密跳板通信，后台继续探测两台设备之间的直连路径。".to_string()
@@ -8695,6 +9025,10 @@ impl Engine<'_> {
                         },
                     )
                 };
+            let p_elapsed = p.last_rates.0.elapsed().as_secs_f64().max(0.001);
+            let p_tx_bps = p.tx_bytes.saturating_sub(p.last_rates.1) as f64 / p_elapsed;
+            let p_rx_bps = p.rx_bytes.saturating_sub(p.last_rates.2) as f64 / p_elapsed;
+            p.last_rates = (Instant::now(), p.tx_bytes, p.rx_bytes);
             peers.push(PeerSnapshot {
                 id: p.advert.id.to_string(),
                 name: p.advert.name.clone(),
@@ -8715,6 +9049,8 @@ impl Engine<'_> {
                 loss_pct: metrics.map(|m| m.loss * 100.0),
                 tx_bytes: p.tx_bytes,
                 rx_bytes: p.rx_bytes,
+                tx_bps: p_tx_bps,
+                rx_bps: p_rx_bps,
                 paths,
                 discovery_complete: p.discovery_done,
                 selection_revision: p.agreement.active_revision,
@@ -8726,6 +9062,7 @@ impl Engine<'_> {
                 negotiation_stage,
                 negotiation_label,
                 negotiation_progress,
+                is_owner: self.room_owner == Some(p.advert.id),
             });
         }
         peers.sort_by(|a, b| a.ip.cmp(&b.ip));
@@ -8778,6 +9115,9 @@ impl Engine<'_> {
             s.nat_detail = nat.detail.clone();
             s.nat_filtering = nat.filtering.clone();
             s.public_udp_candidates = self.advert.udp.iter().filter(|a|discovery::public_ip(a.ip())).count();
+            s.turbo_mode = self.turbo_mode;
+            s.room_owner = self.room_owner.map(|id| id.to_string());
+            s.is_room_owner = self.room_owner == Some(self.identity.id);
             s.discovery_diagnostic = if s.public_udp_candidates==0 && self.started.elapsed()>=Duration::from_secs(6) {
                 "未取得公网 UDP 映射：请检查网络是否允许 UDP、代理/TUN 的 UDP 转发及 STUN 可达性；当前仍可使用中继".into()
             } else if s.public_udp_candidates==0 {
