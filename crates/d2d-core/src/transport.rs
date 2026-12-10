@@ -48,7 +48,14 @@ impl Route {
             Self::Udp(a) => PathKey::new(PathKind::Udp, a),
             Self::PunchedUdp { socket, address } => {
                 let mut key = PathKey::new(PathKind::Udp, address);
-                key.local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+                if let Ok(local) = socket.local_addr() {
+                    key.local_port = local.port();
+                    // The same UDP port can be bound on distinct physical IPv4 interfaces.
+                    // Include the source address in the existing local route discriminator.
+                    if let IpAddr::V4(ip) = local.ip() {
+                        key.connection_id = u64::from(u32::from(ip));
+                    }
+                }
                 key
             }
             Self::Quic(c) => {
@@ -109,8 +116,17 @@ pub enum NetworkEvent {
     Stun {
         server: SocketAddr,
         endpoint: SocketAddr,
+        received: std::time::Instant,
     },
-    NatReport(crate::nat::NatReport),
+    InterfaceStun {
+        socket: Arc<tokio::net::UdpSocket>,
+        server: SocketAddr,
+        endpoint: SocketAddr,
+    },
+    NatReport {
+        report: crate::nat::NatReport,
+        network: CancellationToken,
+    },
     PunchReady {
         peer: d2d_protocol::frame::NodeId,
         generation: u64,
@@ -129,10 +145,16 @@ pub enum NetworkEvent {
         peer: d2d_protocol::frame::NodeId,
         generation: u64,
     },
+    PunchMeasured {
+        request: crate::punch_renewal::Measurement,
+        sockets: Vec<crate::punch_renewal::MeasuredSocket>,
+    },
     TcpStun {
-        endpoint: SocketAddr,
+        sample: crate::tcp_punch::TcpStunSample,
+        network: CancellationToken,
     },
     PortMapped {
+        network: CancellationToken,
         udp: Option<SocketAddr>,
         tcp: Option<SocketAddr>,
         wan_ip: Option<IpAddr>,

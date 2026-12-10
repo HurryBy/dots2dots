@@ -26,6 +26,190 @@ fn relay_config() -> RelayConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_nodes_nominate_the_secondary_stun_socket_and_exchange_data() {
+    secondary_udp_round_trip(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_main_udp_recovers_through_secondary_after_link_loss() {
+    secondary_udp_round_trip(true).await;
+}
+
+async fn secondary_udp_round_trip(lose_primary: bool) {
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut c = config(format!("ws://{}/connect", relay.http));
+    let initial = if lose_primary { "udp" } else { "relay_tcp" };
+    c.transport = Some(initial.into());
+    let mut a = start_node(c.clone()).unwrap();
+    let mut b = start_node(c).unwrap();
+    let aid = NodeId::parse(
+        &a.wait_online(Duration::from_secs(20))
+            .await
+            .unwrap()
+            .node_id,
+    )
+    .unwrap();
+    let bid = NodeId::parse(
+        &b.wait_online(Duration::from_secs(20))
+            .await
+            .unwrap()
+            .node_id,
+    )
+    .unwrap();
+    for node in [&a, &b] {
+        node.block_kind_for_test(d2d_protocol::path::PathKind::Tcp, true)
+            .await;
+        node.block_kind_for_test(d2d_protocol::path::PathKind::Quic, true)
+            .await;
+    }
+    wait_peer(&a, bid, Some(initial), Duration::from_secs(12))
+        .await
+        .unwrap();
+    if lose_primary {
+        agreed_pair(&a, &b, false, Duration::from_secs(12)).await;
+    } else {
+        for node in [&a, &b] {
+            node.candidate_for_test("127.0.0.1:9".parse().unwrap())
+                .await
+                .unwrap();
+        }
+    }
+    let ap = a.secondary_only_for_test(relay.udp, std::net::Ipv4Addr::LOCALHOST).await;
+    let bp = b.secondary_only_for_test(relay.udp, std::net::Ipv4Addr::LOCALHOST).await;
+    if !lose_primary {
+        for node in [&a, &b] {
+            node.force_path_for_test(None).await.unwrap();
+        }
+    }
+    // Losing a committed primary exercises the real keepalive/health timeout.
+    let deadline = Duration::from_secs(if lose_primary { 60 } else { 15 });
+    let converged = tokio::time::timeout(deadline, async {
+        loop {
+            if [(&a, ap, bp), (&b, bp, ap)]
+                .into_iter()
+                .all(|(node, local, remote)| {
+                    node.status.borrow().peers.iter().any(|p| {
+                        p.selection_revision > 0
+                            && p.paths.iter().any(|path| {
+                                path.active
+                                    && path.transport == "udp"
+                                    && path.local_port == local.port()
+                                    && path.endpoint == remote.to_string()
+                            })
+                    })
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    })
+    .await;
+    if converged.is_err() {
+        for node in [&a, &b] {
+            let report = node.export_debug().await;
+            eprintln!("secondary election: {}", report["negotiation_summary"]);
+            for e in report["local"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e["kind"].as_str(),
+                        Some(
+                            "selection_rx"
+                                | "selection_tx"
+                                | "interface_stun_mapping"
+                                | "primary_failed"
+                        )
+                    )
+                })
+            {
+                eprintln!("{}", e);
+            }
+        }
+        panic!("secondary candidate was not paired with its own socket");
+    }
+    for (src, dst, id) in [(&a, &b, bid), (&b, &a, aid)] {
+        src.send_application(id, b"interface-udp".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), dst.inbox.lock().await.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            b"interface-udp"
+        );
+    }
+    let report = a.export_debug().await;
+    let summary = &report["negotiation_summary"];
+    assert!(
+        summary["interface_stun_observations"][0]["mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pair| pair[1] == ap.to_string())
+    );
+    assert!(
+        !summary["stun_observations"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| *v == ap.to_string())
+    );
+    assert!(
+        !summary["local_advert"]["quic"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| *v == ap.to_string())
+    );
+    a.stop().await;
+    b.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_change_preserves_a_healthy_committed_direct_path() {
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut c = config(format!("ws://{}/connect", relay.http));
+    c.transport = Some("udp".into());
+    let mut a = start_node(c.clone()).unwrap();
+    let mut b = start_node(c).unwrap();
+    a.wait_online(Duration::from_secs(20)).await.unwrap();
+    let bid = NodeId::parse(
+        &b.wait_online(Duration::from_secs(20))
+            .await
+            .unwrap()
+            .node_id,
+    )
+    .unwrap();
+    agreed_pair(&a, &b, false, Duration::from_secs(12)).await;
+    let before = a.status.borrow().peers[0].clone();
+    a.change_gateway_for_test().await;
+    a.send_application(bid, b"after-gateway-change".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.inbox.lock().await.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"after-gateway-change"
+    );
+    let summary = a.export_debug().await;
+    let peer = &summary["negotiation_summary"]["peers"][0];
+    assert_eq!(peer["active_revision"], before.selection_revision);
+    assert_eq!(peer["active_transport"], "udp");
+    a.stop().await;
+    b.stop().await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provisional_relay_reports_real_data_path_without_pinning_selection() {
     let relay = spawn_relay(relay_config()).await.unwrap();
     let c = config(format!("ws://{}/connect", relay.http));
@@ -557,6 +741,15 @@ async fn dual_address_dependent_nat_with_port_filter_uses_socket_array() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asymmetric_cone_sniper_punches_four_blade_random_symmetric_cgnat() {
+    four_blade_round_trip(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cone_and_four_blade_address_port_dependent_nat_exchange_encrypted_data() {
+    four_blade_round_trip(true).await;
+}
+
+async fn four_blade_round_trip(apdm: bool) {
     use crate::nat_fixture::Gateway;
     let relay = spawn_relay(relay_config()).await.unwrap();
     let mut c = config(format!("ws://{}/connect", relay.http));
@@ -575,13 +768,18 @@ async fn asymmetric_cone_sniper_punches_four_blade_random_symmetric_cgnat() {
     // - `cone`: Port-Restricted Cone NAT (`127.0.0.2`, EIM + strict port-restricted filter)
     // - `sym`:  4-Blade Random-Port Symmetric CGNAT (`127.0.0.{3,4,5,6}`, unpredictable OS ports)
     let g_cone = Gateway::new_port_restricted_cone("127.0.0.2".parse().unwrap()).await;
-    let g_sym = Gateway::new_multi_blade_cgnat(vec![
+    let blades = vec![
         "127.0.0.3".parse().unwrap(),
         "127.0.0.4".parse().unwrap(),
         "127.0.0.5".parse().unwrap(),
         "127.0.0.6".parse().unwrap(),
-    ])
-    .await;
+    ];
+    let g_sym = if apdm {
+        use crate::nat_fixture::Dependency::AddressPort;
+        Gateway::configured(blades, AddressPort, AddressPort)
+    } else {
+        Gateway::new_multi_blade_cgnat(blades).await
+    };
     cone.candidate_for_test("127.0.0.2:19001".parse().unwrap())
         .await
         .unwrap();
@@ -1966,4 +2164,241 @@ async fn campus_main_udp_round_trip(fixture: crate::node::ConeFixture) {
     sym.stop().await;
     relay.stop().await;
     g_sym.cancel.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_round_recovers_on_a_fresh_secondary_port_and_stays_direct() {
+    stalled_round_trip(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_round_recovers_when_both_original_ports_are_unusable() {
+    stalled_round_trip(true).await;
+}
+
+async fn stalled_round_trip(replace_fixed: bool) {
+    use crate::{nat_fixture::Gateway, node::ConeFixture};
+    use d2d_protocol::path::PathKind;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let relay = spawn_relay(relay_config()).await.unwrap();
+    let mut c = config(format!("ws://{}/connect", relay.http));
+    c.transport = Some("relay_tcp".into());
+    let mut fixed = start_node(c.clone()).unwrap();
+    let mut target = start_node(c).unwrap();
+    let fixed_id = NodeId::parse(
+        &fixed
+            .wait_online(Duration::from_secs(20))
+            .await
+            .unwrap()
+            .node_id,
+    )
+    .unwrap();
+    let target_id = NodeId::parse(
+        &target
+            .wait_online(Duration::from_secs(20))
+            .await
+            .unwrap()
+            .node_id,
+    )
+    .unwrap();
+    wait_peer(
+        &fixed,
+        target_id,
+        Some("relay_tcp"),
+        Duration::from_secs(12),
+    )
+    .await
+    .unwrap();
+    for node in [&fixed, &target] {
+        node.block_kind_for_test(PathKind::Tcp, true).await;
+        node.block_kind_for_test(PathKind::Quic, true).await;
+    }
+    let fixed_listener = fixed.udp_address_for_test().await;
+    let obsolete = if fixed_listener.port() == 58444 {
+        58445
+    } else {
+        58444
+    };
+    fixed
+        .candidate_for_test(SocketAddr::from(([127, 0, 0, 1], obsolete)))
+        .await
+        .unwrap();
+    target
+        .candidate_for_test("127.0.0.3:19001".parse().unwrap())
+        .await
+        .unwrap();
+    let secondary = Ipv4Addr::new(127, 0, 0, 7);
+    let stale = target.secondary_only_for_test(relay.udp, secondary).await;
+    let blades = (3..=6).map(|n| Ipv4Addr::new(127, 0, 0, n)).collect();
+    let gateway = Gateway::stale_uplinks(blades, stale, replace_fixed.then_some(fixed_listener));
+    let observer = if replace_fixed {
+        let mut config = relay_config();
+        config.udp_listen = "127.0.0.9:0".parse().unwrap();
+        Some(spawn_relay(config).await.unwrap())
+    } else {
+        None
+    };
+    let fixture = observer
+        .as_ref()
+        .map_or(ConeFixture::ObservedAuxiliary, |r| {
+            ConeFixture::AdditionalObserver(r.udp)
+        });
+    target.punch_fixture(gateway.clone(), false).await;
+    for node in [&fixed, &target] {
+        node.force_path_for_test(None).await.unwrap();
+    }
+    fixed.simulate_cone_punch_for_test(obsolete, fixture).await;
+    // Reproduce the wire order in the 0.2.2 log with its actual legacy encoding.
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while !target.send_early_legacy_ready_for_test().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    target.punch_fixture(gateway, true).await;
+
+    let ready = tokio::time::timeout(
+        Duration::from_secs(if replace_fixed { 52 } else { 36 }),
+        async {
+            loop {
+                let a = fixed.status.borrow().clone();
+                let b = target.status.borrow().clone();
+                if let (Some(a), Some(b)) = (a.peers.first(), b.peers.first())
+                    && a.transport.as_deref() == Some("udp")
+                    && b.transport.as_deref() == Some("udp")
+                    && a.selection_revision > 0
+                    && a.selection_revision == b.selection_revision
+                    && let Some(addr) = a
+                        .endpoint
+                        .as_ref()
+                        .and_then(|s| s.parse::<SocketAddr>().ok())
+                    && addr.ip()
+                        == if replace_fixed {
+                            Ipv4Addr::LOCALHOST
+                        } else {
+                            secondary
+                        }
+                    && addr != stale
+                    && let Some(path) = b
+                        .paths
+                        .iter()
+                        .find(|p| p.active && p.local_port == addr.port())
+                    && let Ok(other) = path.endpoint.parse::<SocketAddr>()
+                    && (other != fixed_listener) == replace_fixed
+                {
+                    break (addr, other);
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        },
+    )
+    .await;
+    if ready.is_err() {
+        for node in [&fixed, &target] {
+            let log = node.log.lock().unwrap().export();
+            for event in log["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"].as_str().unwrap().starts_with("punch_"))
+            {
+                eprintln!("{event}");
+            }
+            eprintln!("paths: {:?}", node.status.borrow().peers);
+        }
+    }
+    let (elected, fixed_port) =
+        ready.expect("automatic renewal did not elect a newly measured socket");
+    let fixed_log = fixed.log.lock().unwrap().export();
+    let received = fixed_log["events"].as_array().unwrap();
+    let round = if replace_fixed { 2 } else { 1 };
+    if replace_fixed {
+        let measured = received
+            .iter()
+            .find(|e| e["kind"] == "punch_renewal_ready" && e["detail"]["round"] == round)
+            .unwrap();
+        assert_eq!(measured["detail"]["measured"][0], fixed_port.to_string());
+    }
+    let deferred = received
+        .iter()
+        .position(|e| e["kind"] == "punch_ready_deferred")
+        .unwrap();
+    let accepted = received
+        .iter()
+        .position(|e| e["kind"] == "punch_plan_received" && e["detail"]["accepted"] == true)
+        .unwrap();
+    let applied = received
+        .iter()
+        .position(|e| {
+            e["kind"] == "punch_sync_rx"
+                && e["detail"]["action"] == "target_ready"
+                && e["detail"]["sender_generation"].is_null()
+        })
+        .unwrap();
+    assert!(deferred < accepted && accepted < applied);
+    let log = target.log.lock().unwrap().export();
+    let events = log["events"].as_array().unwrap();
+    let renewal = events
+        .iter()
+        .find(|e| e["kind"] == "punch_renewal_ready" && e["detail"]["round"] == round)
+        .unwrap();
+    assert!(
+        renewal["detail"]["measured"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &elected.to_string())
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "punch_sync_tx" && e["detail"]["action"] == "target_ready")
+    );
+    for ready in events
+        .iter()
+        .filter(|e| e["kind"] == "punch_sync_tx" && e["detail"]["action"] == "target_ready")
+    {
+        assert!(events.iter().any(|e| e["kind"] == "punch_plan_sent"
+            && e["detail"]["sent"] == true
+            && e["detail"]["generation"] == ready["detail"]["sender_generation"]
+            && e["seq"].as_u64() < ready["seq"].as_u64()));
+    }
+    // Cross the next renewal deadline and exercise the retained socket readers.
+    tokio::time::sleep(crate::punch_renewal::retry_delay(round) + Duration::from_secs(1)).await;
+    for (src, dst, id, data) in [
+        (&fixed, &target, target_id, b"to-phone".as_slice()),
+        (&target, &fixed, fixed_id, b"to-desktop"),
+    ] {
+        assert_eq!(
+            src.status.borrow().peers[0].transport.as_deref(),
+            Some("udp")
+        );
+        src.send_application(id, data.to_vec()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), dst.inbox.lock().await.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            data
+        );
+        let log = src.log.lock().unwrap().export();
+        assert_eq!(
+            log["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "punch_renewal_started")
+                .count(),
+            round as usize
+        );
+    }
+    fixed.stop().await;
+    target.stop().await;
+    if let Some(observer) = observer {
+        observer.stop().await;
+    }
+    relay.stop().await;
 }

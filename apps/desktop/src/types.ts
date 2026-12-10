@@ -51,7 +51,7 @@ export const defaultIp = (): IpConfig => ({
   enable_ipv6: true, ipv6_cidr: null, ipv6_address: null,
 })
 export const initialSnapshot = (): Snapshot => ({
-  state: 'disconnected', message: '尚未连接网络', node_id: '', client_version: '0.2.1', relay_version: '', active_relay: '', relays: [],
+  state: 'disconnected', message: '尚未连接网络', node_id: '', client_version: '0.2.3', relay_version: '', active_relay: '', relays: [],
   local_ip: null, local_ipv6: null, local_mac: null, dev_mode: 'tun', advertise_exit_node: false, active_exit_node: null,
   interface_name: null, network: '', peers: [], tx_bytes: 0, rx_bytes: 0, tx_bps: 0, rx_bps: 0,
   uptime_seconds: 0, reconnects: 0, mtu: 1280, encrypted: false, tun_active: false, direct_peers: 0, relay_peers: 0, dropped_packets: 0, nat: 'unknown', lease_expires_at: null,

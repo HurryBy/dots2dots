@@ -77,6 +77,12 @@ pub struct Plan {
     pub alternate_sniper_endpoint: Option<SocketAddr>,
     #[serde(default)]
     pub sync_v2: bool,
+    /// Present when this peer supports re-measuring an unsuccessful rendezvous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_round: Option<u32>,
+    /// Additional STUN measurements from sockets kept open for this round.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renewal_candidates: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +96,8 @@ pub enum SyncAction {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncMessage {
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_generation: Option<u64>,
     pub action: SyncAction,
     pub fire_after_ms: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -109,6 +117,9 @@ impl Plan {
     pub fn valid(&self, advertised: &[SocketAddr], allow_loopback: bool) -> bool {
         !self.candidates.is_empty()
             && self.candidates.len() <= 64
+            && self.renewal_candidates.len() <= crate::punch_renewal::TARGET_SOCKETS
+            && (self.sniper_endpoint.is_none() || self.renewal_candidates.len() <= 1)
+            && (self.renewal_candidates.is_empty() || self.renewal_round.is_some_and(|r| r > 0))
             && self
                 .sniper_endpoint
                 .is_none_or(|ep| self.candidates.contains(&ep))
@@ -116,7 +127,7 @@ impl Plan {
                 self.sniper_endpoint.is_some_and(|primary| primary.ip() != ep.ip())
                     && self.candidates.contains(&ep)
             })
-            && self.candidates.iter().all(|a| {
+            && self.candidates.iter().chain(&self.renewal_candidates).all(|a| {
                 a.is_ipv4()
                     && a.port() >= EPHEMERAL_BASE
                     && (discovery::public_ip(a.ip()) || (allow_loopback && a.ip().is_loopback()))
@@ -749,12 +760,9 @@ pub fn expand_birthday_sockets(
     slots: &Arc<Semaphore>,
     events: &mpsc::Sender<NetworkEvent>,
     cancel: &CancellationToken,
-) -> (
-    Vec<Arc<UdpSocket>>,
-    Vec<tokio::sync::OwnedSemaphorePermit>,
-) {
+) -> (Vec<Arc<UdpSocket>>, Vec<SocketReader>) {
     let mut added_sockets = Vec::new();
-    let mut added_permits = Vec::new();
+    let mut added_readers = Vec::new();
     let needed = target_total.saturating_sub(current);
     for _ in 0..needed {
         let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -764,14 +772,45 @@ pub fn expand_birthday_sockets(
             break;
         };
         let sock = Arc::new(sock);
-        read(sock.clone(), events.clone(), cancel.child_token());
+        let reader = SocketReader::start(sock.clone(), events.clone(), cancel, Some(permit));
         added_sockets.push(sock);
-        added_permits.push(permit);
+        added_readers.push(reader);
     }
-    (added_sockets, added_permits)
+    (added_sockets, added_readers)
 }
 
-pub fn read(socket: Arc<UdpSocket>, events: mpsc::Sender<NetworkEvent>, cancel: CancellationToken) {
+pub struct SocketReader {
+    pub local: Option<SocketAddr>,
+    cancel: CancellationToken,
+}
+
+impl SocketReader {
+    pub fn start(
+        socket: Arc<UdpSocket>,
+        events: mpsc::Sender<NetworkEvent>,
+        parent: &CancellationToken,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Self {
+        let local = socket.local_addr().ok();
+        let cancel = parent.child_token();
+        read_udp(socket, events, cancel.clone(), None, permit);
+        Self { local, cancel }
+    }
+}
+
+impl Drop for SocketReader {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub(crate) fn read_udp(
+    socket: Arc<UdpSocket>,
+    events: mpsc::Sender<NetworkEvent>,
+    cancel: CancellationToken,
+    pending: Option<crate::shared_udp::StunTransactions>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
         loop {
@@ -785,7 +824,9 @@ pub fn read(socket: Arc<UdpSocket>, events: mpsc::Sender<NetworkEvent>, cancel: 
                     };
                     let address = canonical(address);
                     let packet = &buffer[..n];
-                    if let Some(inner) = stun::unwrap_indication(packet) {
+                    if let Some(endpoint) = pending.as_ref().and_then(|p| crate::shared_udp::take_stun_response(p, packet, address)) {
+                        let _ = events.try_send(NetworkEvent::InterfaceStun { socket: socket.clone(), server: address, endpoint });
+                    } else if let Some(inner) = stun::unwrap_indication(packet) {
                         if inner.len() <= d2d_protocol::MAX_FRAME && inner.len() >= 4 && inner[..4] == frame::MAGIC {
                             let _ = events.try_send(NetworkEvent::Packet {
                                 bytes: Bytes::copy_from_slice(inner),
@@ -801,6 +842,8 @@ pub fn read(socket: Arc<UdpSocket>, events: mpsc::Sender<NetworkEvent>, cancel: 
                 }
             }
         }
+        drop(socket);
+        drop(permit);
     });
 }
 
@@ -981,6 +1024,47 @@ pub fn targets_with_profile(
     output
 }
 
+/// A second bounded window for a peer with reported port blocks, alongside the original window.
+pub fn pba_alternative(
+    observed: &[SocketAddr],
+    profile: &NatProfile,
+    ordinary: &[SocketAddr],
+    limit: usize,
+) -> Option<Vec<SocketAddr>> {
+    if ordinary.len() != limit || profile.pba_blocks.is_empty() {
+        return None;
+    }
+    let mut ips = Vec::new();
+    for ep in observed {
+        if ep.is_ipv4() && !ips.contains(&ep.ip()) {
+            ips.push(ep.ip());
+        }
+    }
+    let mut missing = Vec::new();
+    let reserved = (limit / 16).min(limit.saturating_sub(observed.len()));
+    for position in 0..3 {
+        for &(lo, hi) in profile.pba_blocks.iter().take(2) {
+            if lo < EPHEMERAL_BASE || hi < lo {
+                continue;
+            }
+            let port = [lo + (hi - lo) / 2, lo, hi][position];
+            for &ip in &ips {
+                let ep = SocketAddr::new(ip, port);
+                if missing.len() < reserved && !ordinary.contains(&ep) && !missing.contains(&ep) {
+                    missing.push(ep);
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let start = observed.len().min(ordinary.len() - missing.len());
+    let mut result = ordinary[..ordinary.len() - missing.len()].to_vec();
+    result.splice(start..start, missing);
+    Some(result)
+}
+
 /// Backwards-compatible bounded target helper (128 targets).
 #[cfg(test)]
 pub fn targets(observed: &[SocketAddr]) -> Vec<SocketAddr> {
@@ -1010,6 +1094,46 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn saturated_adjacent_window_has_a_bounded_pba_alternative() {
+        let observed: Vec<_> = (0..16)
+            .map(|i| SocketAddr::from(([203, 0, 113, 1 + (i % 4) as u8], 12000 + 256 * i)))
+            .collect();
+        let profile = NatProfile {
+            pba_blocks: vec![(32000, 32063), (44032, 44095)],
+            ..Default::default()
+        };
+        let ordinary = targets_with_profile(&observed, Some(&profile), 384);
+        let bonus = pba_alternative(&observed, &profile, &ordinary, 384).unwrap();
+        assert_eq!(ordinary.len(), bonus.len());
+        assert_eq!(&bonus[..observed.len()], observed.as_slice());
+        for ep in &observed[..4] {
+            for port in [32031, 44063] {
+                assert!(bonus.contains(&SocketAddr::new(ep.ip(), port)));
+            }
+        }
+        assert!(pba_alternative(&observed, &NatProfile::default(), &ordinary, 384).is_none());
+    }
+
+    #[tokio::test]
+    async fn retired_socket_reader_releases_its_port_and_permit() {
+        let budget = Arc::new(Semaphore::new(1));
+        let (tx, _rx) = mpsc::channel(4);
+        let parent = CancellationToken::new();
+        let (sockets, readers) = expand_birthday_sockets(0, 4, None, &budget, &tx, &parent);
+        assert_eq!(sockets.len(), 1);
+        let local = sockets[0].local_addr().unwrap();
+        drop(sockets);
+        assert_eq!(budget.available_permits(), 0);
+        drop(readers);
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), budget.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        let _reused = UdpSocket::bind(local).await.unwrap();
+        drop(permit);
+    }
+
+    #[test]
     fn plan_cannot_expand_to_unadvertised_hosts_or_unbounded_ports() {
         let allowed = vec!["203.0.113.5:40000".parse().unwrap()];
         let legacy: Plan =
@@ -1017,6 +1141,11 @@ mod tests {
                 .unwrap();
         assert!(!legacy.sync_v2);
         assert!(legacy.valid(&allowed, false));
+        assert!(legacy.renewal_round.is_none() && legacy.renewal_candidates.is_empty());
+        let mut renewal = Plan { renewal_round: Some(1), renewal_candidates: allowed.clone(), ..legacy };
+        assert!(renewal.valid(&allowed, false));
+        renewal.renewal_candidates[0] = "203.0.113.6:40001".parse().unwrap();
+        assert!(!renewal.valid(&allowed, false));
         assert!(
             Plan {
                 generation: 1,
@@ -1024,6 +1153,8 @@ mod tests {
                 sniper_endpoint: Some(allowed[0]),
                 alternate_sniper_endpoint: None,
                 sync_v2: true,
+                renewal_round: None,
+                renewal_candidates: Vec::new(),
             }
             .valid(&allowed, false)
         );
@@ -1034,6 +1165,8 @@ mod tests {
                 sniper_endpoint: Some("203.0.113.5:40001".parse().unwrap()),
                 alternate_sniper_endpoint: None,
                 sync_v2: true,
+                renewal_round: None,
+                renewal_candidates: Vec::new(),
             }
             .valid(&allowed, false)
         );
@@ -1044,6 +1177,8 @@ mod tests {
                 sniper_endpoint: None,
                 alternate_sniper_endpoint: None,
                 sync_v2: true,
+                renewal_round: None,
+                renewal_candidates: Vec::new(),
             }
             .valid(&allowed, false)
         );
@@ -1081,6 +1216,8 @@ mod tests {
             sniper_endpoint: None,
             alternate_sniper_endpoint: None,
             sync_v2: true,
+            renewal_round: None,
+            renewal_candidates: Vec::new(),
         };
         assert!(plan.valid(&advertised, false));
         let mut prof = NatProfile::default();
@@ -1101,6 +1238,8 @@ mod tests {
             sniper_endpoint: Some(primary),
             alternate_sniper_endpoint: Some(alternate),
             sync_v2: true,
+            renewal_round: None,
+            renewal_candidates: Vec::new(),
         };
         assert!(plan.valid(&plan.candidates, false));
         assert!(!plan.valid(&[primary], false));

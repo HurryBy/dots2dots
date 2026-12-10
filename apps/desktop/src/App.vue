@@ -28,7 +28,7 @@ const natDetail = computed(() => online.value && state.value.nat_detail ? state.
 const state = ref<Snapshot>(initialSnapshot()), error = ref(''), submitting = ref(false), ipOpen = ref(false), expanded = ref<string | null>(null)
 const ipDraft = reactive(defaultIp()), dnsDraft = ref(''), ipError = ref(''), vpnPreparing = ref(false)
 const devModeDraft = ref<'tun' | 'tap'>('tun'), bridgeDraft = ref(''), advertiseExitDraft = ref(false), exitModeDraft = ref<'none' | 'auto' | 'custom'>('none'), exitTargetDraft = ref('')
-const appVersion = ref('0.2.1')
+const appVersion = ref('0.2.3')
 const clientVersionDisplay = computed(() => state.value.client_version || appVersion.value)
 const relayVersionDisplay = computed(() => state.value.relay_version || '')
 const relayHostDisplay = computed(() => {
@@ -246,7 +246,7 @@ async function copyIp(ip: string) { try { await navigator.clipboard.writeText(ip
                     <span v-if="peer.using_as_exit" class="mode-badge exit-active-badge">当前出口</span>
                     <span v-else-if="peer.exit_node" class="mode-badge exit-badge">出口节点</span>
                     <span v-if="isNegotiating(peer)" class="negotiation-badge active-stage"><span class="negotiation-spinner" aria-hidden="true"></span><span>正在协商</span></span>
-                    <span v-else-if="isSustainedProbe(peer)" class="negotiation-badge sustained-stage" :title="peer.connection_detail"><span class="sustained-dot" aria-hidden="true"></span><span>{{ peer.negotiation_label || '持续探测 · 大概率无法直连' }}</span></span>
+                    <span v-else-if="isSustainedProbe(peer)" class="negotiation-badge sustained-stage" :title="peer.connection_detail"><span class="sustained-dot" aria-hidden="true"></span><span>{{ peer.negotiation_label || '继续探测直连' }}</span></span>
                   </div>
                   <div class="peer-ip">
                     <code>{{ peer.ip }}</code>

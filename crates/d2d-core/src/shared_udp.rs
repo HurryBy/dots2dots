@@ -17,7 +17,105 @@ use std::{
     sync::{Arc, Mutex},
     task::{Context, Poll},
 };
-use tokio::sync::mpsc;
+use tokio::{net::UdpSocket, sync::mpsc};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) type StunTransactions = Arc<Mutex<HashMap<[u8; 12], SocketAddr>>>;
+
+pub(crate) fn take_stun_response(
+    pending: &StunTransactions,
+    packet: &[u8],
+    source: SocketAddr,
+) -> Option<SocketAddr> {
+    let id = stun::transaction(packet)?;
+    let mut entries = pending.lock().unwrap();
+    if entries.get(&id) != Some(&source) {
+        return None;
+    }
+    let mapped = stun::parse_response(packet, &id).ok()?;
+    entries.remove(&id);
+    Some(mapped)
+}
+
+/// A secondary IPv4 interface has its own NAT mapping and a single packet reader.
+pub(crate) struct InterfaceUdp {
+    pub socket: Arc<UdpSocket>,
+    pub local: SocketAddr,
+    pending: StunTransactions,
+    cancel: CancellationToken,
+    mappings: Mutex<Vec<(SocketAddr, SocketAddr)>>,
+}
+
+impl InterfaceUdp {
+    pub fn new(
+        socket: UdpSocket,
+        events: mpsc::Sender<NetworkEvent>,
+        parent: &CancellationToken,
+    ) -> io::Result<Arc<Self>> {
+        let local = socket.local_addr()?;
+        let interface = Arc::new(Self {
+            socket: Arc::new(socket),
+            local,
+            pending: Default::default(),
+            cancel: parent.child_token(),
+            mappings: Default::default(),
+        });
+        crate::punch::read_udp(
+            interface.socket.clone(),
+            events,
+            interface.cancel.clone(),
+            Some(interface.pending.clone()),
+            None,
+        );
+        Ok(interface)
+    }
+
+    pub fn probe(&self, server: SocketAddr) {
+        let (id, request) = stun::binding_request();
+        let mut entries = self.pending.lock().unwrap();
+        if self.cancel.is_cancelled()
+            || entries.len() >= 32
+            || entries.values().any(|s| *s == server)
+        {
+            return;
+        }
+        entries.insert(id, server);
+        drop(entries);
+        let pending = self.pending.clone();
+        let socket = self.socket.clone();
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            let query = async {
+                for ms in [250, 500, 1000] {
+                    if !pending.lock().unwrap().contains_key(&id) {
+                        break;
+                    }
+                    let _ = socket.send_to(&request, server).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+            };
+            tokio::select! { _ = cancel.cancelled() => {}, _ = query => {} }
+            pending.lock().unwrap().remove(&id);
+        });
+    }
+
+    pub fn retire(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn note_mapping(&self, server: SocketAddr, mapped: SocketAddr) {
+        let mut mappings = self.mappings.lock().unwrap();
+        mappings.retain(|(s, _)| *s != server);
+        if mappings.len() >= 16 {
+            mappings.remove(0);
+        }
+        mappings.push((server, mapped));
+    }
+
+    pub fn mappings(&self) -> Vec<(SocketAddr, SocketAddr)> {
+        self.mappings.lock().unwrap().clone()
+    }
+}
 
 struct Pending {
     bytes: Bytes,
@@ -114,17 +212,12 @@ impl SharedUdp {
             }
             return;
         }
-        if let Some(transaction) = stun::transaction(packet) {
-            let expected = self.stun.lock().unwrap().get(&transaction).copied();
-            if expected == Some(source) {
-                if let Ok(endpoint) = stun::parse_response(packet, &transaction) {
-                    self.stun.lock().unwrap().remove(&transaction);
-                    let _ = self.events.try_send(NetworkEvent::Stun {
-                        server: source,
-                        endpoint,
-                    });
-                }
-            }
+        if let Some(endpoint) = take_stun_response(&self.stun, packet, source) {
+            let _ = self.events.try_send(NetworkEvent::Stun {
+                server: source,
+                endpoint,
+                received: std::time::Instant::now(),
+            });
         } else if packet.len() >= 4
             && packet.len() <= MAX_FRAME + 128
             && (packet[..4] == frame::MAGIC || packet[..4] == crypto::RELAY_MAGIC)
@@ -215,5 +308,93 @@ impl AsyncUdpSocket for SharedUdp {
         // A stream of raw D2D packets must not monopolize Quinn's driver task.
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn equal_udp_ports_on_two_interfaces_have_distinct_path_keys() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = a.local_addr().unwrap().port();
+        let b = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 2], port)))
+            .await
+            .unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 3], 4242));
+        let route = |socket| {
+            Route::PunchedUdp {
+                socket: Arc::new(socket),
+                address,
+            }
+            .key()
+        };
+        let (a, b) = (route(a), route(b));
+        assert_eq!(a.local_port, b.local_port);
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn interface_demultiplexes_concurrent_stun_and_uses_same_data_socket() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let interface = InterfaceUdp::new(udp, tx, &cancel).unwrap();
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 128];
+        let mut answers = Vec::new();
+        for server in [&a, &b] {
+            interface.probe(server.local_addr().unwrap());
+            let (n, from) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                server.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(from, interface.local);
+            answers.push(stun::binding_response(
+                &stun::transaction(&buf[..n]).unwrap(),
+                from,
+            ));
+        }
+        // Wrong observer for A's transaction, then B's valid answer and a D2D frame.
+        b.send_to(&answers[0], interface.local).await.unwrap();
+        b.send_to(&answers[1], interface.local).await.unwrap();
+        a.send_to(&frame::MAGIC, interface.local).await.unwrap();
+        a.send_to(&answers[0], interface.local).await.unwrap();
+        let mut observers = std::collections::HashSet::new();
+        let mut data = false;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !data || observers.len() < 2 {
+                match rx.recv().await.unwrap() {
+                    NetworkEvent::InterfaceStun {
+                        socket,
+                        server,
+                        endpoint,
+                    } => {
+                        assert!(Arc::ptr_eq(&socket, &interface.socket));
+                        assert_eq!(endpoint, interface.local);
+                        assert!(observers.insert(server));
+                    }
+                    NetworkEvent::Packet {
+                        route: Route::PunchedUdp { socket, address },
+                        ..
+                    } => {
+                        assert!(Arc::ptr_eq(&socket, &interface.socket));
+                        socket.send_to(b"data reply", address).await.unwrap();
+                        data = true;
+                    }
+                    _ => panic!("misattributed interface datagram"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (n, from) = a.recv_from(&mut buf).await.unwrap();
+        assert_eq!((&buf[..n], from), (&b"data reply"[..], interface.local));
+        cancel.cancel();
     }
 }

@@ -1,5 +1,5 @@
-//! Test-only UDP NAT adapter. Public packets use real OS sockets. Mapping is
-//! address-dependent, filtering is address-and-port-dependent on BOTH gateways.
+//! Test-only UDP NAT adapter. Public packets use real OS sockets. Mapping and
+//! inbound filtering can independently depend on the remote address and port.
 //! The adapter changes no D2D frames, authentication, path selection or timers.
 use crate::transport::{NetworkEvent, Route};
 use bytes::Bytes;
@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_util::sync::CancellationToken;
@@ -18,15 +19,39 @@ pub enum FixtureMode {
     MultiBladeRandomSymmetric,
     Pba64Symmetric,
     FourBladePba64Spillover,
+    StalePorts { secondary: SocketAddr, old_fixed: Option<SocketAddr> },
+    Configured(Dependency, Dependency, Option<(usize, Duration)>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dependency {
+    Independent,
+    Address,
+    AddressPort,
+}
+
+impl Dependency {
+    fn key(self, remote: SocketAddr) -> SocketAddr {
+        match self {
+            Self::Independent => SocketAddr::from(([0, 0, 0, 0], 0)),
+            Self::Address => SocketAddr::new(remote.ip(), 0),
+            Self::AddressPort => remote,
+        }
+    }
 }
 
 struct Mapping {
     socket: Arc<UdpSocket>,
     destinations: Arc<Mutex<HashSet<SocketAddr>>>,
+    last_outbound: Arc<Mutex<Instant>>,
+    cancel: CancellationToken,
+}
+impl Drop for Mapping {
+    fn drop(&mut self) { self.cancel.cancel(); }
 }
 pub struct Gateway {
     mode: FixtureMode,
-    mappings: tokio::sync::Mutex<HashMap<(u16, IpAddr), Mapping>>,
+    mappings: tokio::sync::Mutex<HashMap<(SocketAddr, SocketAddr), Mapping>>,
     blades: Vec<Ipv4Addr>,
     allocations: tokio::sync::Mutex<Vec<Arc<UdpSocket>>>,
     next_blade: std::sync::atomic::AtomicUsize,
@@ -82,6 +107,30 @@ impl Gateway {
             next_blade: std::sync::atomic::AtomicUsize::new(0),
             cancel: CancellationToken::new(),
         })
+    }
+
+    pub fn configured(
+        blades: Vec<Ipv4Addr>,
+        mapping: Dependency,
+        filtering: Dependency,
+    ) -> Arc<Self> {
+        assert!(!blades.is_empty());
+        Arc::new(Self {
+            mode: FixtureMode::Configured(mapping, filtering, None),
+            mappings: Default::default(),
+            blades,
+            allocations: Default::default(),
+            next_blade: Default::default(),
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    /// The primary and the old secondary port still reach STUN, but only new
+    /// ports bound to the secondary interface can exchange peer datagrams.
+    pub fn stale_uplinks(blades: Vec<Ipv4Addr>, secondary: SocketAddr, old_fixed: Option<SocketAddr>) -> Arc<Self> {
+        let mut gateway = Self::configured(blades, Dependency::AddressPort, Dependency::AddressPort);
+        Arc::get_mut(&mut gateway).unwrap().mode = FixtureMode::StalePorts { secondary, old_fixed };
+        gateway
     }
 
     /// Reserves an aligned 64-port subscriber PBA block (`base % 64 == 0`) on `public_ip`
@@ -207,7 +256,10 @@ impl Gateway {
     }
 
     pub fn is_cone(&self) -> bool {
-        self.mode == FixtureMode::PortRestrictedCone
+        matches!(
+            self.mode,
+            FixtureMode::PortRestrictedCone | FixtureMode::Configured(Dependency::Independent, ..)
+        )
     }
 
     pub fn blade_ips(&self) -> &[Ipv4Addr] {
@@ -234,18 +286,28 @@ impl Gateway {
         remote: SocketAddr,
         events: mpsc::Sender<NetworkEvent>,
     ) -> Arc<UdpSocket> {
-        let local_port = local.local_addr().unwrap().port();
-        let key = match self.mode {
-            FixtureMode::PortRestrictedCone => (local_port, IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-            FixtureMode::LegacySequential
-            | FixtureMode::MultiBladeRandomSymmetric
-            | FixtureMode::Pba64Symmetric
-            | FixtureMode::FourBladePba64Spillover => (local_port, remote.ip()),
+        let (mapping, filter, limits) = match self.mode {
+            FixtureMode::Configured(mapping, filtering, limits) => (mapping, filtering, limits),
+            FixtureMode::PortRestrictedCone => (Dependency::Independent, Dependency::AddressPort, None),
+            _ => (Dependency::Address, Dependency::AddressPort, None),
         };
+        let key = (local.local_addr().unwrap(), mapping.key(remote));
         let mut entries = self.mappings.lock().await;
+        if let Some((_, idle)) = limits {
+            entries.retain(|_, m| m.last_outbound.lock().unwrap().elapsed() < idle);
+        }
         if let Some(mapping) = entries.get(&key) {
-            mapping.destinations.lock().unwrap().insert(remote);
+            if limits.is_some() { *mapping.last_outbound.lock().unwrap() = Instant::now(); }
+            mapping
+                .destinations
+                .lock()
+                .unwrap()
+                .insert(filter.key(remote));
             return mapping.socket.clone();
+        }
+        if let Some((capacity, _)) = limits && entries.len() >= capacity &&
+            let Some(oldest) = entries.iter().min_by_key(|(_, m)| *m.last_outbound.lock().unwrap()).map(|(k, _)| *k) {
+            entries.remove(&oldest);
         }
         let external = match self.mode {
             FixtureMode::LegacySequential
@@ -263,7 +325,7 @@ impl Gateway {
                 sock2.set_nonblocking(true).unwrap();
                 Arc::new(UdpSocket::from_std(sock2.into()).unwrap())
             }
-            FixtureMode::MultiBladeRandomSymmetric => {
+            FixtureMode::MultiBladeRandomSymmetric | FixtureMode::Configured(..) | FixtureMode::StalePorts { .. } => {
                 let idx = self
                     .next_blade
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -275,20 +337,24 @@ impl Gateway {
                 Arc::new(UdpSocket::from_std(sock2.into()).unwrap())
             }
         };
-        let allowed = Arc::new(Mutex::new(HashSet::from([remote])));
+        let allowed = Arc::new(Mutex::new(HashSet::from([filter.key(remote)])));
+        let cancel = self.cancel.child_token();
+        let last_outbound = Arc::new(Mutex::new(Instant::now()));
         entries.insert(
             key,
             Mapping {
                 socket: external.clone(),
                 destinations: allowed.clone(),
+                last_outbound: last_outbound.clone(),
+                cancel: cancel.clone(),
             },
         );
         let socket = external.clone();
-        let cancel = self.cancel.clone();
         tokio::spawn(async move {
             let mut data = [0u8; 4096];
             loop {
                 tokio::select! {
+                    biased;
                     _=cancel.cancelled()=>break,
                     packet=socket.recv_from(&mut data)=>{
                         let (n,source)=match packet {
@@ -296,7 +362,8 @@ impl Gateway {
                             Err(e) if matches!(e.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionRefused)=>continue,
                             Err(_)=>break,
                         };
-                        if !allowed.lock().unwrap().contains(&source) {continue;}
+                        if !allowed.lock().unwrap().contains(&filter.key(source)) {continue;}
+                        if limits.is_some_and(|(_, idle)| last_outbound.lock().unwrap().elapsed() >= idle) { continue; }
                         let _=events.try_send(NetworkEvent::Packet { bytes:Bytes::copy_from_slice(&data[..n]), route:Route::PunchedUdp {socket:local.clone(),address:source} });
                     }
                 }
@@ -311,6 +378,17 @@ impl Gateway {
         packet: &[u8],
         events: mpsc::Sender<NetworkEvent>,
     ) -> std::io::Result<()> {
+        if let FixtureMode::StalePorts { secondary, old_fixed } = self.mode {
+            let source = local.local_addr()?;
+            let live = match old_fixed {
+                Some(stale) => source.ip().is_unspecified() && remote != stale,
+                None => source.ip() == secondary.ip() && source != secondary,
+            };
+            if live {
+                local.send_to(packet, remote).await?;
+            }
+            return Ok(());
+        }
         assert!(!self.blades.iter().any(|&b| IpAddr::V4(b) == remote.ip()));
         let socket = self.mapping(local, remote, events).await;
         socket.send_to(packet, remote).await?;
@@ -320,5 +398,125 @@ impl Gateway {
 impl Drop for Gateway {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+#[tokio::test]
+async fn bounded_apdm_table_evicts_idle_mappings_and_reopens_them_on_outbound() {
+    let mut g = Gateway::configured(
+        vec![Ipv4Addr::new(127, 0, 0, 2)],
+        Dependency::AddressPort,
+        Dependency::AddressPort,
+    );
+    Arc::get_mut(&mut g).unwrap().mode = FixtureMode::Configured(
+        Dependency::AddressPort,
+        Dependency::AddressPort,
+        Some((2, Duration::from_secs(5))),
+    );
+    let local = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let source = local.local_addr().unwrap();
+    let (events, mut rx) = mpsc::channel(8);
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        peers.push(UdpSocket::bind("127.0.0.3:0").await.unwrap());
+    }
+    let (a, b, c) = (
+        peers[0].local_addr().unwrap(),
+        peers[1].local_addr().unwrap(),
+        peers[2].local_addr().unwrap(),
+    );
+    let first = g.mapping(local.clone(), a, events.clone()).await;
+    g.mapping(local.clone(), b, events.clone()).await;
+    g.mapping(local.clone(), a, events.clone()).await;
+    let active = g.mapping(local.clone(), c, events.clone()).await;
+    {
+        let entries = g.mappings.lock().await;
+        assert_eq!(entries.len(), 2);
+        assert!(!entries.contains_key(&(source, b)));
+        *entries[&(source, a)].last_outbound.lock().unwrap() =
+            Instant::now() - Duration::from_secs(6);
+    }
+    peers[0]
+        .send_to(b"expired", first.local_addr().unwrap())
+        .await
+        .unwrap();
+    let blocked = tokio::time::timeout(Duration::from_millis(120), rx.recv()).await;
+    assert!(blocked.is_err());
+    peers[2]
+        .send_to(b"active", active.local_addr().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap(), Some(NetworkEvent::Packet { bytes, .. }) if bytes == &b"active"[..])
+    );
+    let reopened = g.mapping(local, a, events).await;
+    assert!(!Arc::ptr_eq(&first, &reopened));
+    peers[0]
+        .send_to(b"renewed", reopened.local_addr().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap(), Some(NetworkEvent::Packet { bytes, .. }) if bytes == &b"renewed"[..])
+    );
+}
+
+#[tokio::test]
+async fn mapping_and_filtering_are_independent_for_all_nine_combinations() {
+    use Dependency::{Address, AddressPort, Independent};
+    use std::time::Duration;
+    let bind = |ip| UdpSocket::bind((Ipv4Addr::new(127, 0, 0, ip), 0));
+    let local = Arc::new(bind(1).await.unwrap());
+    let a = bind(3).await.unwrap();
+    let b = bind(3).await.unwrap();
+    let c = bind(4).await.unwrap();
+    for mapping in [Independent, Address, AddressPort] {
+        for filtering in [Independent, Address, AddressPort] {
+            let g = Gateway::configured(vec![Ipv4Addr::new(127, 0, 0, 2)], mapping, filtering);
+            let (events, mut rx) = mpsc::channel(16);
+            let mut packet = [0u8; 16];
+            g.send(
+                local.clone(),
+                a.local_addr().unwrap(),
+                b"open",
+                events.clone(),
+            )
+            .await
+            .unwrap();
+            let (_, external) = a.recv_from(&mut packet).await.unwrap();
+            // A permitted packet after both challenges is a positive end marker.
+            b.send_to(b"same-ip", external).await.unwrap();
+            c.send_to(b"other-ip", external).await.unwrap();
+            a.send_to(b"end", external).await.unwrap();
+            let mut seen = HashSet::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(NetworkEvent::Packet { bytes, .. }) = rx.recv().await {
+                    if bytes == &b"end"[..] {
+                        break;
+                    }
+                    seen.insert(bytes);
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(seen.contains(&b"same-ip"[..]), filtering != AddressPort);
+            assert_eq!(seen.contains(&b"other-ip"[..]), filtering == Independent);
+            for (peer, reuse) in [
+                (&b, mapping != AddressPort),
+                (&c, mapping == Independent),
+                (&a, true),
+            ] {
+                g.send(
+                    local.clone(),
+                    peer.local_addr().unwrap(),
+                    b"check",
+                    events.clone(),
+                )
+                .await
+                .unwrap();
+                let (_, source) = peer.recv_from(&mut packet).await.unwrap();
+                assert_eq!(source == external, reuse, "{mapping:?}/{filtering:?}");
+            }
+            g.cancel.cancel();
+        }
     }
 }

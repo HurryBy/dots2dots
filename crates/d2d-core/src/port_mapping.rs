@@ -777,7 +777,11 @@ async fn release_lease(lease: &ActiveLease, udp_port: u16, tcp_port: u16) {
     let _ = tokio::time::timeout(Duration::from_millis(350), cleanup).await;
 }
 
-fn emit_mapped(events: &mpsc::Sender<NetworkEvent>, lease: &ActiveLease) {
+fn emit_mapped(
+    events: &mpsc::Sender<NetworkEvent>,
+    lease: &ActiveLease,
+    network: &CancellationToken,
+) {
     let double_nat = !discovery::public_ip(lease.wan_ip);
     let udp = lease
         .udp_ext
@@ -786,6 +790,7 @@ fn emit_mapped(events: &mpsc::Sender<NetworkEvent>, lease: &ActiveLease) {
         .tcp_ext
         .map(|port| SocketAddr::new(lease.wan_ip, port));
     let _ = events.try_send(NetworkEvent::PortMapped {
+        network: network.clone(),
         udp,
         tcp,
         wan_ip: Some(lease.wan_ip),
@@ -803,18 +808,24 @@ pub fn spawn_port_mapper(
     tcp_port: u16,
     events: mpsc::Sender<NetworkEvent>,
     cancel: CancellationToken,
-) {
-    if physical_v4.is_empty() || (udp_port == 0 && tcp_port == 0) {
-        return;
-    }
+    previous: Option<tokio::task::JoinHandle<()>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // A delayed delete from the previous task must finish before a new lease
+        // can reuse the same gateway, internal port and external port.
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        if cancel.is_cancelled() || physical_v4.is_empty() || (udp_port == 0 && tcp_port == 0) {
+            return;
+        }
         let mut active: Option<ActiveLease> = None;
         let mut reported_failure = false;
         loop {
             if active.is_none() {
                 if let Some(lease) = acquire_lease(&physical_v4, &gateways, udp_port, tcp_port).await
                 {
-                    emit_mapped(&events, &lease);
+                    emit_mapped(&events, &lease, &cancel);
                     active = Some(lease);
                 } else if !reported_failure {
                     reported_failure = true;
@@ -842,7 +853,7 @@ pub fn spawn_port_mapper(
                 _ = tokio::time::sleep(wait) => {
                     if let Some(mut lease) = active.take() {
                         if renew_lease(&mut lease, udp_port, tcp_port).await {
-                            emit_mapped(&events, &lease);
+                            emit_mapped(&events, &lease, &cancel);
                             active = Some(lease);
                         }
                     }
@@ -852,7 +863,7 @@ pub fn spawn_port_mapper(
         if let Some(lease) = active {
             release_lease(&lease, udp_port, tcp_port).await;
         }
-    });
+    })
 }
 
 #[cfg(test)]

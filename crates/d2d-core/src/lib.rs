@@ -10,6 +10,7 @@ mod net_env;
 pub mod node;
 mod port_mapping;
 mod punch;
+mod punch_renewal;
 pub mod relay;
 mod room_auth;
 mod selection;
